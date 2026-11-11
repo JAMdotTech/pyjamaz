@@ -2,15 +2,17 @@
 
 Date: 2026-11-09
 
-Last updated: 2026-11-10
+Last updated: 2026-11-11
 
 Repository: `/Users/arjan/Development/pyjamaz`
 
 Specification: [Graypaper 0.8.0, June 3, 2026](</Users/arjan/Documents/Jamdot Tech/Graypaper/graypaper-0.8.0.pdf>), Chapter 14 (pages 26–29) and Appendix H (pages 71–73).
 
-Updated after the local Chapter 14 review fixes. The existing networking prototype is checkpointed, and its protocol review findings remain deferred to the networking work.
+The JAMNP-S v1 prototype and its peer/QUIC tests are parked on the local branch `az-jamnps`. The current feature branch keeps the local Chapter 14 calculations, canonical RPC submission, verified import storage, metadata and retention services. Peer acquisition and wire submission/serving are explicit stubs; absent local data raises retryable `DataUnavailable`. The pre-feature block transport, CLI and certificate behavior are restored to `750c1f16`.
 
-Specification precedence is the [v0.8.0 release](https://github.com/jam-conformance/jam-test-vectors/releases/tag/v0.8.0) at `d3c089c9a1d5352ad353626d7a2db8589f137b2a`, the explicitly selected additional [PR #563](https://github.com/gavofyork/graypaper/pull/563) exception, then GP 0.8.0. Delegated networking follows [JAMNP-S v1 at e0b7d291](https://github.com/zdave-parity/jam-np/blob/e0b7d2910afc0a7406043a4c79828edbcc357c2e/simple.md).
+The three later local fixes remain reverted as requested. Consequently, the explicit finality guard can still mistake an allocated candidate for committed state, older local reports lack provenance-index migration, and missing historical headers/bodies can be dropped from backfill progress. Those issues remain deferred in the saved local patch and are not solved by parking networking.
+
+Specification precedence is the [v0.8.0 release](https://github.com/jam-conformance/jam-test-vectors/releases/tag/v0.8.0) at `d3c089c9a1d5352ad353626d7a2db8589f137b2a`, the explicitly selected additional [PR #563](https://github.com/gavofyork/graypaper/pull/563) exception, then GP 0.8.0. The parked networking branch targets [JAMNP-S v1 at e0b7d291](https://github.com/zdave-parity/jam-np/blob/e0b7d2910afc0a7406043a4c79828edbcc357c2e/simple.md).
 
 ## Changes on this branch and their motivation
 
@@ -27,7 +29,7 @@ Branch: `az-segment-recovery-import`. The first branch change below follows `750
 | `2309d233` | Fall back to the finalized head after restart; bound metadata backfill; normalize corrupt local export caches | Keep retained sources available after startup, avoid full-history rescans per miss/head, repair missing records from retained context, and keep local cache failures retryable. |
 | `c64a886f` | Require explicit trusted finality before availability pruning | Existing parent-finalization conventions must not authorize deletion. Confirmations can lag storage finality without rewinding storage; repeated/older confirmations cannot regress trusted availability finality. |
 
-For review, use `git diff 0e780285..HEAD` for the incremental local fixes and `git diff 750c1f16..HEAD` for the complete branch. `git show <commit>` isolates each change. No networking or CLI files changed after the checkpoint.
+For review, use `git diff 0e780285..HEAD` for the incremental local fixes and `git diff 750c1f16..HEAD` for the complete branch. `git show <commit>` isolates each change. The networking-parking change restores the pre-feature transport and CLI, removes the added availability wire codecs and peer workers, and preserves their implementation/tests on `az-jamnps`. The parking branch has a restoration commit above the stubbed feature branch, so the deferred implementation can be reviewed and brought back later.
 
 The GP-facing signatures and return values remain unchanged:
 
@@ -47,13 +49,13 @@ Storage finalization retains availability data by default. A future trusted-fina
 await app.finalize(header_hash, availability_finality_confirmed=True)
 ```
 
-The confirmation requires valid retained headers on committed active ancestry. An older canonical checkpoint can confirm availability without moving storage finality backwards. Trusted availability-finality knowledge is deliberately conservative after restart: it must be confirmed again before pruning. Until that integration supplies confirmations, audit payloads are retained. The existing 672-epoch minimum, shared-data protection and active-request protection still apply when pruning is authorized.
+The confirmation checks retained active ancestry, but its use of `has_state_at` is not sufficient evidence that a candidate overlay was committed; that known guard issue remains deferred. An older canonical checkpoint can confirm availability without moving storage finality backwards. Trusted availability-finality knowledge is deliberately conservative after restart: it must be confirmed again before pruning. Until that integration supplies confirmations, audit payloads are retained. The existing 672-epoch minimum, shared-data protection and active-request protection still apply when pruning is authorized.
 
 Remaining networking review work includes historical/current/builder access rules, CE133 import acquisition, missing-ancestor catch-up, response limits during reading, persistent-link key pinning and checkpoint/genesis configuration. Full guarantee coordination, assurance voting and audit/judgment production also remain outside these local fixes. Existing automatic assurance production is not newly gated by this change.
 
 ## Assessment
 
-**Appendix H recovery and the local Chapter 14 submission, report, artifact and import path are implemented, including the five local review fixes and conservative retention guard. Networking remains a prototype with deferred review findings. Full guarantee coordination, assurance voting and audit judgments remain Chapters 15–17 work. The selected PR #563 equality and footprint policies are retained.**
+**Appendix H recovery and the local Chapter 14 submission, report, artifact and import path are implemented, including the five local review fixes and conservative retention guard. Networking is stubbed here, with the prototype and its deferred review findings preserved on `az-jamnps`. Full guarantee coordination, assurance voting and audit judgments remain Chapters 15–17 work. The selected PR #563 equality and footprint policies are retained.**
 
 The analysis compared the specification with the relevant code, reran tests and reproduced several boundary cases.
 
@@ -76,7 +78,7 @@ Chapter 14 defines deterministic calculations and data services used by later va
 | **14.12** | Construct paged proofs for exported segments | **Implemented.** Encoding, decoding, canonical-count checks, padding validation and direct-proof reconstruction exist. |
 | **14.13** | Compute `Ξ(p,c,l,v)` | **Implemented.** Authorization precedes bundle validation/acquisition. Runtime and public `Ξ` share the authorized report calculation, with one authorization per unchanged attempt. |
 | **14.14** | Package-hash-to-export-root correspondence | **Implemented.** Recent/pending report mappings and canonical source records establish correspondence. Builder mappings are checked against known reports. Local artifacts remain distinct from chain-backed sources. |
-| **14.15** | `X`, `L_l`, `S_l` and `J_l` | **Implemented locally.** Known-source checks precede supplied/cached imports; imports are verified before use. Peer requests and recovery exist in the networking prototype, whose review findings remain open. |
+| **14.15** | `X`, `L_l`, `S_l` and `J_l` | **Implemented locally.** Known-source checks precede supplied/cached imports; imports are verified before use. Peer requests and recovery are deferred to `az-jamnps`; the feature branch uses local data and explicit acquisition stubs. |
 | **14.16** | Assemble the auditable bundle `B(p,l)` | **Implemented.** A shared canonical codec covers production RPC, client and fuzzer submission, including import justifications. Truncation, conflicting data, noncanonical encoding and trailing data are rejected. |
 | **14.17** | Derive the package availability specification from the computed bundle and exports | **Implemented.** Report construction calls `A` with the package hash, assembled bundle, flattened exports and explicit assurer count. |
 | **14.18** | Calculate availability commitments | **Implemented.** `availability_spec` returns only the GP specification; `build_availability_artifacts` shares its calculation and retains encoded rows and proofs for distribution. |
@@ -101,7 +103,7 @@ This is the selected additional exception to the release/GP source policy. No al
 
 ### Authorization ordering
 
-Cheap package/core checks precede Is-Authorized, which runs against a detached service-state snapshot. Bundle hashing, import-proof validation and peer recovery follow successful authorization. Staged CE133/146 submissions use a bounded initial QUIC receive window and expand it after authorization.
+Cheap package/core checks precede Is-Authorized, which runs against a detached service-state snapshot. Bundle hashing, import-proof validation and peer recovery follow successful authorization. The parked CE133/146 implementation uses a bounded initial QUIC receive window and expands it after authorization. On this branch those wire entry points raise `NotImplementedError`; canonical local RPC submission remains available.
 
 The runtime binds that result to the package, requested core, committed head/root and ordered validator keys. It reuses the result through the private authorized-report calculation and restarts when those inputs become stale. Public `Ξ(p,c,l,v)` retains its signature and report-only return value. See [report computation](/Users/arjan/Development/pyjamaz/pyjamaz/refinement.py) and [runtime orchestration](/Users/arjan/Development/pyjamaz/pyjamaz/runtime/pipelines/refine.py).
 
@@ -170,23 +172,23 @@ The convenience functions `encode_blob`, `recover_blob` and `recover_segment` co
 
 Erasure recovery does not authenticate data. Authentication occurs when `recover_import` verifies the resulting segment against the committed export root.
 
-The analysis reproduced a case containing five valid shards and one corrupt systematic shard. The convenience function selected the systematic set, and import verification rejected the result. Selecting the valid parity subset succeeded. H.6 assumes valid input chunks. The peer acquisition layer now follows CE139 with a CE140 retry using individually proven chunks if reconstructed segment/proof verification fails; the mathematical helper remains a deterministic recovery function.
+The analysis reproduced a case containing five valid shards and one corrupt systematic shard. The convenience function selected the systematic set, and import verification rejected the result. Selecting the valid parity subset succeeded. H.6 assumes valid input chunks. The parked peer acquisition layer follows CE139 with a CE140 retry using individually proven chunks if reconstructed segment/proof verification fails. The feature branch retains deterministic recovery for caller-supplied shards; automatic peer acquisition is a stub.
 
 ## Distributed availability implementation
 
-The availability runtime supplies the data services consumed by Chapters 15–17.
+The feature branch retains local metadata, artifact storage and verified import access for Chapters 15–17. Automatic peer acquisition, availability request serving and staged wire submission resume on `az-jamnps`.
 
 | Capability | Implementation | Boundary |
 |---|---|---|
-| **Acquiring imports** | Verified local imports/full exports, CE148 guarantor requests, CE139 ordinary shards, CE140 proven retry | Four requests in flight, five-second timeouts, one peer pass per recovery phase; insufficient data is retryable |
+| **Acquiring imports** | Verified local imports/full exports; explicit peer-acquisition stub | Missing local data remains retryable. CE148/139/140 requests, bounds and peer retries are parked on `az-jamnps` |
 | **Original assuring set** | Source records preserve validator order, core, guarantor identities and registration/assurance block references | Historical metadata is reconstructed in bounded batches only when retained context suffices; unavailable records are isolated and otherwise remain unavailable |
 | **Availability artifacts** | Encoded bundle chunks, export/proof-page rows and outer co-paths persist before report readiness | Each successful report attempt encodes one `(package hash,v)` artifact set |
 | **Chunk proofs** | Appendix E.2 well-balanced traces, complete-row, audit-chunk and combined segment-chunk verification | Root-first proof order, singleton hashing, exact dimensions and indexes are checked |
-| **Chunk distribution** | Accepted guarantees enqueue assigned-shard acquisition through CE137; CE138/147 and CE139/140/148 serve retained data | Readiness is exposed without producing assurance votes |
+| **Chunk distribution** | Local assigned-row readiness remains available; automatic acquisition and serving are stubs | No availability peer worker or wire codecs are active on this feature branch |
 | **Availability eligibility** | Canonical source lookup follows the selected branch and historical peer identities | Builder-provided mappings do not establish chain-backed metadata; local retention expiry is not a consensus rule |
 | **Retention** | Atomic versioned records, audit payloads until confirmed assurance finality, segment rows for at least 672 epochs | Explicit trusted-finality confirmation authorizes pruning; parent-finalization calls retain data. Active requests, incomplete sharing context and shared data remain protected |
-| **Transport** | Prototype pinned-v1 framing, identities and selected availability streams | Networking review findings remain deferred; passing loopback tests do not establish complete protocol conformance |
-| **Assuring and auditing** | Verified data acquisition/storage/serving and readiness | Full guarantee coordination, assurance voting, audit selection and judgment production remain Chapters 15–17 |
+| **Transport** | Pre-feature block transport restored; added v1 implementation is parked on `az-jamnps` | No new availability protocol is advertised here; future wire entry points explicitly reject calls |
+| **Assuring and auditing** | Verified local storage, proofs and readiness | Peer data services are deferred; full guarantee coordination, assurance voting, audit selection and judgment production remain Chapters 15–17 |
 
 The implementation is in [availability calculations](/Users/arjan/Development/pyjamaz/pyjamaz/availability.py), [storage](/Users/arjan/Development/pyjamaz/pyjamaz/d3l.py), [runtime data services](/Users/arjan/Development/pyjamaz/pyjamaz/runtime/availability.py) and [transport](/Users/arjan/Development/pyjamaz/pyjamaz/transport/protocol_jamnp_s.py). Retained bundle-chunk hashes and co-paths permit long-lived CE140 proofs after audit payload deletion.
 
@@ -194,7 +196,11 @@ The PDF also describes preparing distributions for two differently sized validat
 
 ## Verification and confidence
 
-The final implementation regression run produced:
+The current parking change has dedicated regressions for local import/assigned-row access, retryable missing data, no peer calls, explicit wire stubs, local-only startup and successful refinement after local data arrives. Historical peer and QUIC integration tests are retained on `az-jamnps`, rather than collected against the stubs.
+
+The parking regression run passed **863 tests with ten skips and 14 known expected failures**, plus **four recovered-import tests with the Graypaper interpreter**. GP calculation files, canonical bundle encoding, source storage, constants and deviation checks are unchanged. The ten skips include the eight previously deferred batch-CLI tests. Existing uncommitted user edits were preserved and excluded from the parking commit.
+
+Before networking was parked, the implementation regression run produced:
 
 - **730 passed, two skipped and 14 expected failures** across recovery, refinement, hostcalls, reports, traces and submission/artifact/storage/lifecycle tests, including unchanged transport regression tests. This extends the earlier 497-pass and 693-pass baselines.
 - **Six additional passes with the Graypaper interpreter** for local and peer recovered-import integration through the real PVM.
@@ -208,7 +214,7 @@ The final implementation regression run produced:
 
 An additional broader run found seven stale tests in the pre-existing untracked `test/test_fuzzer_refinement_batch.py`: they require an absent `fuzzer traces --results-file` option. That batch-CLI feature is outside this change. Existing reference expectations were not rewritten.
 
-The [erasure tests](/Users/arjan/Development/pyjamaz/test/test_erasure.py), [import-recovery tests](/Users/arjan/Development/pyjamaz/test/test_import_recovery.py), [peer/PVM tests](/Users/arjan/Development/pyjamaz/test/test_peer_availability.py), [lifecycle tests](/Users/arjan/Development/pyjamaz/test/test_availability_lifecycle.py) and [QUIC tests](/Users/arjan/Development/pyjamaz/test/test_jamnp_transport.py) support these conclusions.
+The [erasure tests](/Users/arjan/Development/pyjamaz/test/test_erasure.py), [import-recovery tests](/Users/arjan/Development/pyjamaz/test/test_import_recovery.py), [lifecycle tests](/Users/arjan/Development/pyjamaz/test/test_availability_lifecycle.py) and [network-deferral tests](/Users/arjan/Development/pyjamaz/test/test_availability_network_deferred.py) support the local path. The peer/PVM and QUIC tests remain on `az-jamnps`.
 
 The 340-count check is round-trip evidence, not 340 independent byte-level reference oracles. Likewise, the availability-root construction test independently assembles the structure but shares the native erasure backend. Additional external golden outputs for complete `B`, `A` and `Ξ` calculations would strengthen the conformance evidence.
 
@@ -222,16 +228,16 @@ The 14 expected failures are documented conflicts in upstream report vectors: th
 | **Chapter 14 package rules and report calculations** | **Implemented**, retaining the selected PR #563 exception and authorization-first ordering |
 | **Local recovered imports into refinement** | **Implemented and integration-tested** |
 | **Production bundle RPC ingestion** | **Implemented**, including import justifications and requested cores |
-| **Distributed shard acquisition, proofs and distribution** | **Proof calculations implemented; networking prototype remains under deferred review** |
-| **Historical metadata and local availability lifecycle** | **Implemented locally**, with unavailable context isolated, bounded repair and a conservative trusted-finality guard |
+| **Distributed shard acquisition, proofs and distribution** | **Proof calculations retained; peer acquisition and wire serving stubbed; prototype parked on az-jamnps** |
+| **Historical metadata and local availability lifecycle** | **Partially complete locally**; candidate-finality safety, legacy-index migration and missing-header/body retry fixes remain deferred |
 | **Complete honest-assurer and auditor operation** | **Outside this change: Chapters 15–17 coordination, voting and judgments** |
 
 ## Recommendations
 
-1. Complete the deferred networking review fixes before treating the availability protocol as conformant. Connect a trusted finality source to the conservative pruning guard.
+1. Keep networking deferred on `az-jamnps`. Review its known findings and PR #170 before resuming; connect trusted finality only after fixing the current candidate-commit guard.
 2. Connect the existing data-readiness services to the remaining Chapters 15–17 coordination, assurance and audit workflows.
 3. Add independent external golden `B`, `A` and full-report outputs when available. Current root-structure checks share the native erasure backend; the pinned erasure vectors provide an independent oracle for that backend.
-4. Keep aioquic pinned to 1.3.0 while its small mutual-TLS/receive-window integration hooks use private interfaces, and rerun the QUIC identity/framing/flow-control suite on upgrades.
+4. When resuming the parked v1 work, keep aioquic pinned to 1.3.0 while its mutual-TLS/receive-window hooks use private interfaces, and rerun the QUIC identity/framing/flow-control suite on upgrades.
 5. Evaluate large-package throughput before adding optimizations or simultaneous preparation for differently sized validator sets. Both remain deliberately deferred.
 
-Existing pre-v1 certificates containing IP SANs must be regenerated; v1 requires the single DNS SAN derived from the Ed25519 key. The CLI certificate initializer now derives that name correctly. Startup also requires the genesis header hash for the v1 ALPN, supplied by persisted genesis data or an explicit transport constructor argument.
+The certificate and genesis-hash requirements of the v1 prototype apply to `az-jamnps`. The current feature branch retains the pre-feature CLI/certificate behavior.

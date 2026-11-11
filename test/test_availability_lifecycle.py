@@ -116,7 +116,6 @@ def test_failed_state_commit_does_not_publish_source_metadata(transition_app):
     with pytest.raises(OSError, match='commit failed'):
         asyncio.run(app.state_transition(block))
     assert app.d3l_store.sources() == []
-    assert app.runtime.availability._queue.empty()
 
 
 def test_skipped_guarantee_validation_does_not_publish_source_metadata(transition_app, monkeypatch):

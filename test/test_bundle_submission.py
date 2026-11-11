@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from pyjamaz import refinement as refinement_module
-from pyjamaz.availability import BundleData, DataUnavailable
+from pyjamaz.availability import BundleData
 from pyjamaz.bundle import decode_bundle, decode_package, encode_bundle
 from pyjamaz.exceptions import ProcessWorkpackageError
 from pyjamaz.merkle import ConstantDepthMerkleTree
@@ -13,8 +13,6 @@ from pyjamaz.models.common import ImportSegment, WorkExecResult, WorkItemExtrins
 from pyjamaz.refinement import Refinement
 from pyjamaz.rpc.rpc import rpcSubmitWorkPackageBundle
 from pyjamaz.rpc.ws_client import WebsocketClient
-from pyjamaz.runtime.availability import AvailabilityRuntime
-from pyjamaz.transport.jamnp_messages import encode_import_proofs
 from pyjamaz.utils import base64_encode
 from test.test_runtime_refinement import package, runtime
 
@@ -184,61 +182,3 @@ def test_stale_staged_authorization_is_not_reused(runtime, monkeypatch):
 
     asyncio.run(run())
     assert len(calls) == 2
-
-
-@pytest.mark.parametrize('kind', [133, 146])
-def test_staged_network_payloads_queue_complete_bundle_and_reuse_authorization(runtime, monkeypatch, kind):
-    if kind == 146:
-        value, imports, proofs = bundle_case()
-        runtime.app.working_state.recent_history.recent_blocks = [SimpleNamespace(reported=[
-            SimpleNamespace(hash=b's' * 32, exports_root=value.items[0].import_segments[0].tree_root),
-        ])]
-        payloads = [b'abc', b''.join(imports), encode_import_proofs(proofs)]
-    else:
-        value, imports, proofs = package(), [], []
-        value.items[0].extrinsic = [WorkItemExtrinsic.from_blob(b'abc')]
-        payloads = [b'abc']
-    availability = AvailabilityRuntime(runtime.app)
-    runtime.app.runtime = SimpleNamespace(refine_pipeline=runtime.pipeline, availability=availability)
-    calls = []
-    authorize = Refinement.authorize
-
-    def counted(self, *args):
-        calls.append(args)
-        return authorize(self, *args)
-
-    monkeypatch.setattr(Refinement, 'authorize', counted)
-
-    async def run():
-        context = await availability.authorize_submission(bytes(32), 0, value, {})
-        assert await availability.complete_submission(context, kind, payloads) == []
-        item = runtime.pipeline._pending_work_packages[value.hash()]
-        assert item.bundle == encode_bundle(value, [b'abc'], imports, proofs)
-        await runtime.pipeline._refine_work_package(item)
-        assert item.status.Reported
-
-    asyncio.run(run())
-    assert len(calls) == 1
-    assert runtime.invocations[-1]['extrinsics'] == [[b'abc']]
-    assert runtime.invocations[-1]['work_items_import_segments'] == [imports]
-
-
-def test_staged_completion_rejects_stale_snapshot_before_payload_validation(runtime, monkeypatch):
-    value = package()
-    availability = AvailabilityRuntime(runtime.app)
-    runtime.app.runtime = SimpleNamespace(refine_pipeline=runtime.pipeline, availability=availability)
-
-    def unexpected(*_):
-        pytest.fail('stale submission reached payload validation')
-
-    monkeypatch.setattr(BundleData, 'from_parts', unexpected)
-
-    async def run():
-        context = await availability.authorize_submission(bytes(32), 0, value, {})
-        context.authorization.head_root = b'old' * 10 + b'!!'
-        with pytest.raises(DataUnavailable, match='stale'):
-            await availability.complete_submission(context, 133, [b'invalid data'])
-
-    asyncio.run(run())
-    assert runtime.pipeline._pending_work_packages == {}
-    assert runtime.invocations == []

@@ -38,9 +38,9 @@ class NodeRuntime:
             await self.accumulate_pipeline.notify_timeslot(timeslot=timeslot)
             if self.app.d3l_store is not None:
                 try:
-                    self.availability.retry_assigned()
+                    self.availability.refresh_sources()
                 except Exception:
-                    logging.exception('Could not retry availability acquisition')
+                    logging.exception('Could not refresh local availability metadata')
             DEBUG and logging.debug(f"⏳️ Timeslot worker: {timeslot}")
             await anyio.sleep(max(0.01, self.app.get_next_slot_timestamp() - time.time() + 0.01))
 
