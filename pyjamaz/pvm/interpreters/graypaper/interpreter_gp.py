@@ -338,6 +338,7 @@ class PVMInterpreter:
         if not self.code_valid or int(pc) not in self.inst_pos:
             self.status = ExitReason.panic.value
             self.exit_value = None
+            self.gas_paid = False
             return
 
         # GP-0.8 A.4 | Single-Step State Transition
@@ -938,7 +939,7 @@ class PVMInterpreter:
 
                         r_a = min(12, self.code[self.pc + 1] % 16)
                         r_b = min(12, self.code[self.pc + 1] // 16)
-                        r_d = min(12, self.code[self.pc + 2])
+                        r_d = min(12, self.code[self.pc + 2] & 15)
 
                         w_a = self.reg[r_a]
                         w_b = self.reg[r_b]
@@ -1207,3 +1208,6 @@ class PVMInterpreter:
                 if opcode in TERMINATION_OPCODES:
                     self.current_block_start = None
                 self.pc = int(u32(int(self.pc) + int(self.skip_len)))
+
+        if self.status in (ExitReason.halt.value, ExitReason.panic.value):
+            self.gas_paid = False

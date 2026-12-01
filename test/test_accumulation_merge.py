@@ -35,10 +35,12 @@ NEW_HASH = blake2b_256_hash(NEW_BLOB)
 SLOT = 43
 
 
-def account(balance=100_000, *, populated=False):
+def account(balance=100_000, *, populated=False, supervisor=2**32 - 1):
     return ServiceAccount(
         code_hash=OLD_HASH if populated else NEW_HASH,
         balance=balance,
+        supervisor=supervisor,
+        supervisor_creation_slot=1,
         gas_limit_accumulate=0,
         gas_limit_on_transfer=0,
         footprint_storage_bytes=100 if populated else 0,
@@ -107,7 +109,8 @@ def setup_round(monkeypatch, initial_accounts, *, backing_only=False):
             invocation_state = deepcopy(accumulation_state)
             invocation_state.services.pending_changes = PendingChanges()
             provisions = actions[service_id](invocation_state.services) or []
-            return PvmAccumulateOutput(invocation_state, [], None, 0, provisions)
+            modified = set(invocation_state.services.pending_changes.service_accounts)
+            return PvmAccumulateOutput(invocation_state, [], None, 0, provisions, modified)
 
         monkeypatch.setattr(component, "single_step_accumulation", invoke)
         return asyncio.run(component.parallel_accumulation(
@@ -173,10 +176,10 @@ def test_authorizer_queues_merge_independently_per_core(monkeypatch, assigners):
 @pytest.mark.parametrize("registrar", [1, 3])
 @pytest.mark.parametrize("accumulates", [False, True])
 @pytest.mark.parametrize("backing_only", [False, True])
-def test_foreign_eject_and_recreate_preserves_prior_account(
+def test_supervisor_eject_and_recreate_installs_replacement(
     monkeypatch, registrar, accumulates, backing_only
 ):
-    original = account(populated=True)
+    original = account(populated=True, supervisor=registrar)
     services, run = setup_round(
         monkeypatch, {registrar: account(), 2: original}, backing_only=backing_only
     )
@@ -201,28 +204,30 @@ def test_foreign_eject_and_recreate_preserves_prior_account(
 
     committed = persisted(services)
     actual = committed.retrieve_service_account(2)
-    assert actual.code_hash == original.code_hash
-    assert actual.balance == original.balance + (7 if accumulates else 0)
-    assert actual.creation_slot == original.creation_slot
-    assert actual.footprint_storage_bytes == original.footprint_storage_bytes
-    assert committed.retrieve_storage_item(2, OLD_KEY) == b"old value"
-    assert committed.retrieve_preimage(2, OLD_HASH) == OLD_BLOB
-    assert committed.retrieve_preimage_availability(2, OLD_HASH, len(OLD_BLOB)) == [1, 2]
+    assert actual.code_hash == NEW_HASH
+    assert actual.balance == 123
+    assert actual.creation_slot == SLOT
+    assert actual.footprint_storage_bytes == 0
     with pytest.raises(StateKeyNoResult):
-        committed.retrieve_preimage_availability(2, NEW_HASH, len(NEW_BLOB))
-    if accumulates:
-        assert committed.retrieve_storage_item(2, NEW_KEY) == b"own write"
+        committed.retrieve_storage_item(2, OLD_KEY)
+    with pytest.raises(StateKeyNoResult):
+        committed.retrieve_preimage(2, OLD_HASH)
+    with pytest.raises(StateKeyNoResult):
+        committed.retrieve_preimage_availability(2, OLD_HASH, len(OLD_BLOB))
+    assert committed.retrieve_preimage_availability(2, NEW_HASH, len(NEW_BLOB)) == []
+    with pytest.raises(StateKeyNoResult):
+        committed.retrieve_storage_item(2, NEW_KEY)
     if not backing_only:
         detached = services.services[2]
         assert detached.balance == actual.balance
-        assert detached.storage_items[OLD_KEY] == b"old value"
-        assert detached.preimages == original.preimages
-        assert detached.preimage_availability == original.preimage_availability
+        assert detached.storage_items == {}
+        assert detached.preimages == {}
+        assert detached.preimage_availability == {(NEW_HASH, len(NEW_BLOB)): []}
 
 
 @pytest.mark.parametrize("ejector", [1, 3])
 def test_ejection_wins_over_recipient_updates_and_pending_reapplication(monkeypatch, ejector):
-    services, run = setup_round(monkeypatch, {ejector: account(), 2: account(populated=True)})
+    services, run = setup_round(monkeypatch, {ejector: account(), 2: account(populated=True, supervisor=ejector)})
 
     def recipient(state):
         own = state.retrieve_service_account(2)
@@ -252,7 +257,7 @@ def test_ejection_wins_over_recipient_updates_and_pending_reapplication(monkeypa
 
 
 def test_deleted_service_id_can_be_created_in_a_later_round(monkeypatch):
-    services, run = setup_round(monkeypatch, {1: account(), 2: account(populated=True)})
+    services, run = setup_round(monkeypatch, {1: account(), 2: account(populated=True, supervisor=1)})
     run({1: lambda state: eject_populated_account(state, 2)})
     assert not services.service_exists(2)
 
@@ -272,7 +277,7 @@ def test_deleted_service_id_can_be_created_in_a_later_round(monkeypatch):
 
 
 def test_foreign_provision_is_ignored_when_recipient_is_deleted(monkeypatch):
-    target = account(populated=True)
+    target = account(populated=True, supervisor=3)
     target.preimage_availability[(NEW_HASH, len(NEW_BLOB))] = []
     services, run = setup_round(monkeypatch, {1: account(), 2: target, 3: account()})
 
@@ -348,3 +353,12 @@ def test_new_service_created_then_deleted_leaves_no_orphan_maps(monkeypatch):
         committed.retrieve_preimage(9, OLD_HASH)
     with pytest.raises(StateKeyNoResult):
         committed.retrieve_preimage_availability(9, OLD_HASH, len(OLD_BLOB))
+
+
+def test_reused_supervisor_id_falls_back_to_the_junior(monkeypatch):
+    replacement_supervisor = account()
+    replacement_supervisor.creation_slot = SLOT
+    junior = account(supervisor=1)
+    services, _ = setup_round(monkeypatch, {1: replacement_supervisor, 2: junior}, backing_only=True)
+
+    assert services.effective_supervisor(2, services.retrieve_service_account(2)) == 2

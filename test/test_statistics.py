@@ -3,6 +3,7 @@ import os
 import unittest
 from typing import Optional
 
+from jamcodec.types import VarInt64
 from parameterized import parameterized
 
 from pyjamaz.settings import TEST_SUITE
@@ -11,7 +12,7 @@ from pyjamaz.models.context import AppContext, BlockContext
 from pyjamaz.state.components import Statistics
 from pyjamaz.storage import InMemoryStorageEngine
 from pyjamaz.models.block import Header, Extrinsic
-from pyjamaz.models.state import StatisticsState, TimeslotState, ValidatorPoolState
+from pyjamaz.models.state import ActivityRecord, StatisticsState, TimeslotState, ValidatorPoolState
 try:
     from test.vector_fixtures import stf_vector_dir
 except ModuleNotFoundError:  # Direct script execution.
@@ -33,6 +34,13 @@ def get_test_vector_files(file_filter: Optional[str] = None):
 
 
 class TestStatistics(unittest.TestCase):
+
+    def test_validator_activity_uses_compact_naturals(self):
+        counters = (0, 127, 128, 2**32 + 1, 2**32 - 1, 1)
+        record = ActivityRecord(*counters)
+        encoded = record.to_jam_bytes()
+        self.assertEqual(encoded.to_bytes(), b"".join(VarInt64.encode(value).to_bytes() for value in counters))
+        self.assertEqual(ActivityRecord.from_jam_bytes(encoded), record)
 
     @classmethod
     def setUpClass(cls):

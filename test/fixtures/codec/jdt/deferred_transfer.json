@@ -3,5 +3,6 @@
   "receiver": 2982398,
   "amount": 1000000000000000,
   "memo": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-  "gas_limit": 3000000000000000
+  "gas_limit": 3000000000000000,
+  "to_supervisor_balance": true
 }

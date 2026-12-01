@@ -42,9 +42,11 @@
         "code_hash": "2a00000000000000000000000000000000000000000000000000000000000000",
         "balance": 50000,
         "footprint_storage_items": 5,
-        "footprint_storage_bytes": 200
+        "footprint_storage_bytes": 200,
+        "supervisor": 42
       }
-    }
+    },
+    "timeslot": 100
   },
   "expected-regs": [
     0,

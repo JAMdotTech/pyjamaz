@@ -9,7 +9,7 @@ from pyjamaz.app import PyjamazApp
 from pyjamaz.exceptions import StateKeyNoResult
 from pyjamaz.hashing import blake2b_256_hash
 from pyjamaz.models.block import Preimage
-from pyjamaz.models.builder import ServiceRegistry
+from pyjamaz.models.builder import BOOTSTRAP_SERVICE_REGISTRY_KEY, ServiceRegistry
 from pyjamaz.models.common import WorkPackage, WorkPackageStatus
 from pyjamaz.settings import DEBUG
 from pyjamaz.utils import format_hash, base64_encode, base64_decode
@@ -152,7 +152,7 @@ def rpcParameters(app, params):
             "max_extrinsics": gp_const.MAXIMUM_NUMBER_EXTRINSICS_WORK_PACKAGE,
             "availability_timeout": gp_const.UNAVAILABLE_WORK_REPLACEMENT_PERIOD,
             "val_count": gp_const.VALIDATOR_COUNT,
-            "max_input": gp_const.MAXIMUM_SIZE_WORK_PACKAGE,
+            "max_input": gp_const.MAXIMUM_WORK_PACKAGE_INPUT_SIZE,
             "max_service_code_size": gp_const.MAXIMUM_SIZE_SERVICE_CODE,
             "basic_piece_len": gp_const.SIZE_ERASURE_CODED_PIECES,
             "max_imports": gp_const.MAXIMUM_NUMBER_IMPORTS_WORK_PACKAGE,
@@ -206,7 +206,7 @@ def rpcListServices(app: PyjamazApp, params):
     services = [0]
     try:
         # Check bootstrap service for service registry
-        services_registry = app.working_state.services.retrieve_storage_item(0, b'\x10service_registry')
+        services_registry = app.working_state.services.retrieve_storage_item(0, BOOTSTRAP_SERVICE_REGISTRY_KEY)
         services_registry = ServiceRegistry.from_jam_bytes(JamBytes(services_registry))
         services += [info.id for meta, info in services_registry.services]
     except StateKeyNoResult:

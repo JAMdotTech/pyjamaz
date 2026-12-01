@@ -48,7 +48,7 @@ from pyjamaz.pvm import *
 
 
 data_dir = path.join(path.dirname(path.abspath(__file__)), 'data')
-default_db_path = path.join(data_dir, 'db')
+default_db_path = path.join(data_dir, f'db-gp{GP_VERSION}')
 
 
 def ipv6_to_byte_array(ip_str:str) -> bytearray:

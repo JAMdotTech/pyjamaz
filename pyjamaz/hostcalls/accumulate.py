@@ -2,9 +2,7 @@ from copy import deepcopy
 from typing import List
 
 from jamcodec.base import JamBytes
-from jamcodec.types import U64, U32
 
-from pyjamaz import settings
 from pyjamaz.exceptions import StateKeyNoResult
 from pyjamaz.graypaper_constants import MAXIMUM_AUTHORIZATION_QUEUE_ITEMS, CORE_COUNT, \
     PREIMAGE_EXPUNGE_TIMESLOTS, SIZE_TRANSFER_MEMO, MINIMUM_PUBLIC_SERVICE_ID
@@ -12,6 +10,7 @@ from pyjamaz.hashing import blake2b_256_hash
 from pyjamaz.models.common import ValidatorData, DeferredTransfer
 from pyjamaz.models.state import ServiceAccount, ServicesState
 from pyjamaz.hostcalls.models import AccumulateInvocationContext
+from pyjamaz.state.base import PREIMAGE_LENGTH_BOUND
 from pyjamaz.pvm.constants import ExitCondition, ExitReason, MEM_R
 from pyjamaz.pvm.exceptions import PVMMemoryError
 from pyjamaz.pvm.invocation import InvocationMutationOutput, PVMLogger
@@ -19,10 +18,14 @@ from pyjamaz.pvm import PVMMemory
 from pyjamaz.hostcalls.constants import HostCallResult
 from pyjamaz.hostcalls import hostcall
 from pyjamaz.hostcalls.gas import gas_cost_by_size, gas_cost_by_item_count
-from pyjamaz.utils import format_hash
 
 U32_MAX = 2 ** 32
-U64_MAX = 2 ** 64
+SELF = HostCallResult.NONE.value
+
+
+def _return_result(output: InvocationMutationOutput, result: HostCallResult) -> None:
+    output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    output.registers[7] = result.value
 
 
 @hostcall(gas_cost_by_item_count(422, 20, 12))
@@ -31,90 +34,70 @@ def hc_bless(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_B) | Set privileged services (host call 16).
+
+    Registers r7 through r12 give the manager ID, a pointer to one little-endian
+    u32 assigner ID per core, the delegator ID, the registrar ID, a pointer to
+    always-accumulate records, and the number of records. Each record contains
+    a little-endian u32 service ID and u64 baseline gas allocation. A value of
+    2**64 - 1 in an ID or pointer register keeps the corresponding privilege.
+    An assigner entry of 2**32 - 1 keeps the current assigner for that core.
+
+    The manager may replace any privilege. Other callers may reassign only
+    the assigner, delegator, or registrar roles they hold. Always-accumulate
+    services receive their baseline gas each block, plus gas from work items
+    where applicable.
+
+    Unreadable memory causes a panic. The call writes HUH to r7 for an
+    unauthorized change or duplicate always-accumulate service, WHO for an
+    out-of-range manager, delegator, or registrar ID, and OK on success.
     """
-    GP-0.8.0-section:B.7 (Ω_B) | Accumulate host function: bless.
+    logger and logger.hc_regs("BLESS", "accumulate")
+    manager, assigner_address, delegator, registrar, always_address, count = map(int, registers[7:13])
+    caller = x.context.service_account_id
+    privileges = x.context.state_context.privileged_services
+    manager = privileges.manager if manager == SELF else manager
+    delegator = privileges.delegator if delegator == SELF else delegator
+    registrar = privileges.registrar if registrar == SELF else registrar
 
-    Set the privileged services.
-    manager: The ID of the service which may effectually call bless in the future.
-    assigners: The IDs of the services which may effectually call assign in the future (one per core).
-    delegator: The ID of the service which may effectually call designate in the future.
-    always_acc: The list of service IDs which accumulate at least once in every JAM block,
-    together with the baseline gas they get for accumulation. This may be supplemented with
-    additional gas should there be Work Items for the service.
-    --------------------------
-    State transition function for privileged services.
-    Updates gas limits for privileged services
+    try:
+        assigners = privileges.assigners
+        if assigner_address != SELF:
+            raw = memory.read_bytes(assigner_address, 4 * CORE_COUNT)
+            requested = (int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4))
+            assigners = [old if new == U32_MAX - 1 else new
+                         for old, new in zip(privileges.assigners, requested, strict=True)]
 
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"BLESS", "accumulate")
-
-    # Privileged services:
-    m = registers[7]  # m: index of manager service (manager of chi(X))
-    a = int(registers[8])  # a: address to read values of the assign services (UInt32 for memory)
-    v = registers[9]  # v: index of designate service (validator queue)
-    r = registers[10] # r: index of registrar service
-    o = int(registers[11])  # offset to read service indices (UInt32 for memory)
-    n = registers[12] # number of entries in the auto_accumulate_services dictionary to read
-
-    assigners = None # GP: bold_a
-    if memory.is_accessible(a, 4 * CORE_COUNT, MEM_R):
-        try:
-            assigners = []
-            for idx in range(CORE_COUNT):
-                offset = a + idx * 4
-                assigners.append(U32.decode(JamBytes(memory.read_bytes(offset, 4))))
-        except PVMMemoryError:
-            assigners = None   # bold_a = ∇
-
-    auto_accumulate_services = None #GP: bold_z
-    if memory.is_accessible(o, 12 * n, MEM_R):
-        try:
-            auto_accumulate_services = {}
-            for idx in range(n):
-                offset = o + idx * 12
-                service_idx = U32.decode(JamBytes(memory.read_bytes(offset, 4)))
-                gas = U64.decode(JamBytes(memory.read_bytes(offset + 4, 8)))
-                auto_accumulate_services[service_idx] = gas
-        except PVMMemoryError:
-            auto_accumulate_services = None   # bold_g = ∇
-
-    if auto_accumulate_services is None or assigners is None:
+        always = privileges.always_accumulators
+        if always_address != SELF:
+            raw = memory.read_bytes(always_address, 12 * count) if count else b''
+            always = {
+                int.from_bytes(raw[i:i + 4], 'little'): int.from_bytes(raw[i + 4:i + 12], 'little')
+                for i in range(0, len(raw), 12)
+            }
+    except PVMMemoryError:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("BLESS PANIC", f"m={m} a={a} v={v}")
-    elif (
-        x.context.service_account_id != x.context.state_context.privileged_services.manager
-        and not (settings.GP_VERSION == "0.8.0" and settings.GP080_NON_MANAGER_BLESS_COMPAT)
-    ):
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-    elif m >= 2**32 or v >= 2**32 or r >= 2**32:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.WHO.value
-        logger and logger.hc_log("BLESS WHO", f"m={m} a={a} v={v} r={r}")
-    else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.OK.value
+        return
 
-        ps = x.context.state_context.privileged_services
-        ps.manager = m
-        ps.assigners = assigners
-        ps.delegator = v
-        ps.registrar = r
-        ps.always_accumulators = auto_accumulate_services
+    can_change = caller == privileges.manager or (
+        manager == privileges.manager
+        and (delegator == privileges.delegator or caller == privileges.delegator)
+        and (registrar == privileges.registrar or caller == privileges.registrar)
+        and always == privileges.always_accumulators
+        and all(new == old or caller == old for old, new in zip(privileges.assigners, assigners))
+    )
+    if not can_change or (always_address != SELF and len(always) != count):
+        return _return_result(invocation_output, HostCallResult.HUH)
+    if any(not 0 <= service_id < U32_MAX for service_id in (manager, delegator, registrar)):
+        return _return_result(invocation_output, HostCallResult.WHO)
 
-        logger and logger.hc_log("BLESS OK", f"m={m} a={a} v={v} r={r}")
+    privileges.manager = manager
+    privileges.assigners = assigners
+    privileges.delegator = delegator
+    privileges.registrar = registrar
+    privileges.always_accumulators = always
+    _return_result(invocation_output, HostCallResult.OK)
 
 
 @hostcall(1818)
@@ -123,29 +106,17 @@ def hc_assign(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
-    """
-    GP-0.8.0-section:B.7 (Ω_A) | Accumulate host function: assign.
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_A) | Update a core's authorization queue (host call 17).
 
-    Assign a series of authorizers to a core.
-    core: The index of the core to assign the authorizers to.
-    auth_queue: The authorizer-queue to assign to the core. These are a series of AuthorizerHash values,
-    which determine what kinds of Work Packages are allowed to be executed on the core.
-    Returns Ok on success or Err if the operation failed. Failure can only happen if the value of core is out of range.
-    --------------------------
-    Update authorization queue (state transition function of Phi)
+    Register r7 gives the core index, r8 points to the fixed-size queue of
+    32-byte authorizer hashes, and r9 gives the new assigner's service ID.
+    The core's current assigner may replace both the queue, which determines
+    the authorizers available for work packages on that core, and its assigner.
 
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
+    Unreadable memory causes a panic. The call writes CORE to r7 for an
+    out-of-range core, HUH for a caller other than the current assigner,
+    WHO for an out-of-range new assigner ID, and OK on success.
     """
     logger and logger.hc_regs(f"ASSIGN", "accumulate")
     core_index = int(registers[7])  # Core index to update (0..341)
@@ -198,27 +169,16 @@ def hc_designate(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
-    """
-    GP-0.8.0-section:B.7 (Ω_D) | Accumulate host function: designate.
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_D) | Replace the validator queue (host call 18).
 
-    Designate the new validator keys.
-    keys: The new validator keys.
-    Only callable by the designated delegator service.
-    --------------------------
-    Update the validator Queue (State transition function for the validator queue)
+    Register r7 points to the 336-byte validator key records and r8 gives
+    their count. The count must be a multiple of three between six and three
+    times the core count inclusive. Only the delegator service may update
+    the queue.
 
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
+    Unreadable memory causes a panic. The call writes HUH to r7 for an invalid
+    count or unauthorized caller and OK when it replaces the queue.
     """
     logger and logger.hc_regs(f"DESIGNATE", "accumulate")
     o = int(registers[7])  # memory offset (UInt32)
@@ -267,40 +227,22 @@ def hc_checkpoint(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_C) | Checkpoint Accumulate effects (host call 19).
+
+    Copy the current invocation context into its savepoint so that state
+    changes, pending transfers, provided preimages, and a yielded hash through
+    that point can survive a panic or an out-of-gas exit. Equation (B.12)
+    selects the last savepoint for those exits, or the initial context if no
+    checkpoint was made.
+
+    The call takes no register operands and writes the gas remaining after
+    its charge to r7.
     """
-    GP-0.8.0-section:B.7 (Ω_C) | Accumulate host function: checkpoint.
-
-    Checkpoint the state of the accumulation at present.
-    In the case that accumulation runs out of gas or otherwise terminates unexpectedly, all changes extrinsic to the
-    machine state, such as storage writes and transfers, will be rolled back to the most recent call to checkpoint,
-    or the beginning of the accumulation if no checkpoint has been made.
-    --------------------------
-    Copy the invocation result context x to y
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"CHECKPOINT", "accumulate")
-    #invocation_output.registers[7] = invocation_output.gas_limit
-    gas_value = invocation_output.gas_limit
-    if gas_value < 0:
-        # Note: convert to two's complement
-        gas_value = (1 << 64) + gas_value
-    invocation_output.registers[7] = gas_value
-
-    invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-    # TODO: optimize deepcopy?
+    logger and logger.hc_regs("CHECKPOINT", "accumulate")
     x.savepoint_context = deepcopy(x.context)
+    invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    invocation_output.registers[7] = invocation_output.gas_limit
 
 
 @hostcall(3855)
@@ -309,117 +251,139 @@ def hc_new(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_N) | Create a service (host call 20).
+
+    Register r7 gives the funding service ID (2**64 - 1 selects the caller),
+    r8 gives the requested service ID, r9 gives the funding mode, and r10
+    points to a 60-byte descriptor. It contains a 32-byte code hash, a
+    little-endian u32 code length, and three little-endian u64 values for the
+    minimum per-item Accumulate gas, minimum transfer memo gas, and deposit
+    offset. Only the manager may grant a nonzero offset.
+
+    Modes 0 and 2 debit the funder's regular balance and permit the funder
+    or its effective supervisor to call. Modes 1 and 3 debit its supervisor
+    balance and require the effective supervisor. Modes 0 and 1 fund the
+    new account's regular balance, and modes 2 and 3 fund its supervisor
+    balance. The caller is the new service's parent and supervisor, and the
+    service starts with a pending request for the code preimage. The registrar
+    may select an ID below the minimum public service ID. Other creations
+    take the next free public ID.
+
+    Unreadable memory causes a panic. The call writes HUH to r7 for an invalid
+    code length, mode, or authorization, WHO for a missing funding service,
+    CASH for insufficient funds or a funding balance below its threshold,
+    and FULL when the selected reserved ID is occupied. On success it writes
+    the allocated service ID.
     """
-    GP-0.8.0-section:B.7 (Ω_N) | Accumulate host function: new.
-
-    Creates new service account.
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"NEW", "accumulate")
-    o = int(registers[7])  # offset to read service data from (UInt32 for memory)
-    l = registers[8]   # size (byte length) of the code blob (UInt64)
-    g = registers[9]   # gas_limit_accumulate (UInt64)
-    m = registers[10]  # gas_limit_on_transfer (UInt64)
-    f = registers[11]  # deposit_offset (UInt64)
-    i = registers[12]  # new public service ID (UInt64)
-
-    code_hash = None
-    if 0 < l < 2**32 and memory.is_accessible(o, 32, MEM_R):
-        try:
-            code_hash = memory.read_bytes(o, 32)  # GP: c
-        except PVMMemoryError:
-            pass
-
-    service_id = x.context.service_account_id
-    service_account = None
-    new_service_id = None
-    deducted_balance = None
-    new_service_account = None  # GP: bold_s
-
-    if not code_hash is None:
-        new_service_account = ServiceAccount(
-            code_hash=code_hash,
-            balance=0,
-            gas_limit_accumulate=g,
-            gas_limit_on_transfer=m,
-            footprint_storage_items=0,
-            footprint_storage_bytes=0,
-            storage_items={},  # bold_s
-            preimages={},  # bold_p
-            preimage_availability={},  # {(code_hash, l): []} #bold_l
-            deposit_offset=f,
-            creation_slot=x.timeslot,
-            last_accumulation_slot=0,
-            parent_service=x.context.service_account_id,
-        )
-
-        new_service_id = x.context.new_service_account_id
-        new_service_account.update_footprint_add_preimage(l)
-        new_service_account.balance = new_service_account.threshold_balance
-        service_account = x.context.state_context.services.retrieve_service_account(service_id)
-        deducted_balance = service_account.balance - new_service_account.threshold_balance
-
-    if code_hash is None:
+    caller = x.context.service_account_id
+    source, requested_id, mode, address = map(int, registers[7:11])
+    source = caller if source == SELF else source
+    try:
+        descriptor = memory.read_bytes(address, 60)
+    except PVMMemoryError:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("NEW PANIC", f"service={service_id}")
+        return
+    code_hash = descriptor[:32]
+    code_length = int.from_bytes(descriptor[32:36], 'little')
+    accumulate_gas = int.from_bytes(descriptor[36:44], 'little')
+    transfer_gas = int.from_bytes(descriptor[44:52], 'little')
+    gratis = int.from_bytes(descriptor[52:60], 'little')
+    if code_length >= PREIMAGE_LENGTH_BOUND:
+        return _return_result(invocation_output, HostCallResult.HUH)
 
-    elif f != 0 and service_id != x.context.state_context.privileged_services.manager:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        logger and logger.hc_log(
-            "NEW HUH",
-            f"service={service_id} attempted non-zero deposit_offset f={f} without manager privileges"
+    state = x.context.state_context
+    services = state.services
+    try:
+        funding_account = services.retrieve_service_account(source)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.WHO)
+    protected_source = mode in (1, 3)
+    supervisor = services.effective_supervisor(source, funding_account)
+    can_fund = caller == supervisor or (caller == source and not protected_source)
+    privileges = state.privileged_services
+    if mode > 3 or not can_fund or (gratis and caller != privileges.manager):
+        return _return_result(invocation_output, HostCallResult.HUH)
+
+    caller_account = funding_account if source == caller else services.retrieve_service_account(caller)
+    account = ServiceAccount(
+        code_hash=code_hash, balance=0, gas_limit_accumulate=accumulate_gas,
+        gas_limit_on_transfer=transfer_gas, footprint_storage_bytes=0,
+        deposit_offset=gratis, footprint_storage_items=0, storage_items={},
+        preimages={}, preimage_availability={}, creation_slot=x.timeslot,
+        last_accumulation_slot=0, parent_service=caller, supervisor=caller,
+        supervisor_creation_slot=caller_account.creation_slot,
+    )
+    account.update_footprint_add_preimage(code_length)
+    deposit = account.threshold_balance
+    if mode in (0, 1):
+        account.balance = deposit
+    else:
+        account.supervisor_balance = deposit
+    if protected_source:
+        funding_account.supervisor_balance -= deposit
+    else:
+        funding_account.balance -= deposit
+    if (funding_account.balance < 0 or funding_account.supervisor_balance < 0
+            or funding_account.balance + funding_account.supervisor_balance < funding_account.threshold_balance):
+        return _return_result(invocation_output, HostCallResult.CASH)
+
+    if caller == privileges.registrar and requested_id < MINIMUM_PUBLIC_SERVICE_ID:
+        service_id = requested_id
+        if services.service_exists(service_id):
+            return _return_result(invocation_output, HostCallResult.FULL)
+    else:
+        service_id = x.context.new_service_account_id
+        x.context.new_service_account_id = state.check_service_id(
+            MINIMUM_PUBLIC_SERVICE_ID
+            + (service_id - MINIMUM_PUBLIC_SERVICE_ID + 42) % (U32_MAX - MINIMUM_PUBLIC_SERVICE_ID - 2**8)
         )
 
-    elif deducted_balance < service_account.threshold_balance:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.CASH.value
-        logger and logger.hc_log("NEW CASH", f"service={service_id} deducted_balance={deducted_balance} threshold_balance={service_account.threshold_balance} code_hash={code_hash} code_len={l}")
+    services.store_service_account(source, funding_account)
+    services.store_service_account(service_id, account)
+    services.store_preimage_availability(service_id, code_hash, code_length, [])
+    x.context.modified_accounts.add(source)
+    invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    invocation_output.registers[7] = service_id
 
-    elif (service_id == x.context.state_context.privileged_services.registrar and i < MINIMUM_PUBLIC_SERVICE_ID and
-          x.context.state_context.services.service_exists(i)):
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
 
-        invocation_output.registers[7] = HostCallResult.FULL.value
-        logger and logger.hc_log(
-            "NEW FULL",
-            f"service={service_id} i={i} deducted_balance={deducted_balance} threshold_balance={service_account.threshold_balance} code_hash={code_hash} code_len={l}"
-            )
+@hostcall(1000)
+def hc_supervisor(
+        registers: List[int],
+        memory: PVMMemory,
+        x: AccumulateInvocationContext,
+        invocation_output: InvocationMutationOutput,
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_V) | Change a supervisor (host call 29).
 
-    else:
+    Register r7 gives the target service ID and r8 gives the new supervisor's
+    ID. A value of 2**64 - 1 selects the caller in either register.
+    Only the target's effective supervisor may designate a replacement.
+    Equation (9.11) makes the target its own effective supervisor when the
+    recorded supervisor is missing or its creation slot differs, so this
+    call records the replacement's service ID and creation slot together.
 
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    The call writes WHO to r7 if either service is missing, HUH if the caller
+    lacks supervision authority, and OK on success.
+    """
+    caller = x.context.service_account_id
+    target, supervisor = map(int, registers[7:9])
+    target = caller if target == SELF else target
+    supervisor = caller if supervisor == SELF else supervisor
+    services = x.context.state_context.services
+    try:
+        account = services.retrieve_service_account(target)
+        supervisor_account = services.retrieve_service_account(supervisor)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.WHO)
+    if caller != services.effective_supervisor(target, account):
+        return _return_result(invocation_output, HostCallResult.HUH)
 
-        if service_id == x.context.state_context.privileged_services.registrar and i < MINIMUM_PUBLIC_SERVICE_ID:
-            new_service_id = i
-        else:
-            updated_new_service_id = (MINIMUM_PUBLIC_SERVICE_ID + (new_service_id - MINIMUM_PUBLIC_SERVICE_ID + 42) %
-                                      (2 ** 32 - MINIMUM_PUBLIC_SERVICE_ID - 2 ** 8))
-            x.context.new_service_account_id = x.context.state_context.check_service_id(
-                updated_new_service_id
-            )
-
-        invocation_output.registers[7] = new_service_id
-
-        service_account.balance = deducted_balance
-
-        x.context.state_context.services.store_service_account(service_id, service_account)
-        x.context.state_context.services.store_service_account(new_service_id, new_service_account)
-        x.context.state_context.services.store_preimage_availability(new_service_id, code_hash, l, [])
-
-        logger and logger.hc_log("NEW OK", f"old_service={service_id} code_hash={code_hash} code_len={l}")
+    account.supervisor = supervisor
+    account.supervisor_creation_slot = supervisor_account.creation_slot
+    services.store_service_account(target, account)
+    x.context.modified_accounts.add(target)
+    _return_result(invocation_output, HostCallResult.OK)
 
 
 @hostcall(1028)
@@ -428,57 +392,40 @@ def hc_upgrade(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_U) | Upgrade service code and gas limits (host call 21).
+
+    Register r7 gives the target service ID (2**64 - 1 selects the caller),
+    r8 points to the 32-byte code hash, r9 gives the minimum Accumulate gas
+    per work item, and r10 gives the minimum gas per deferred transfer memo.
+    The target's code is looked up by hash in its preimage store when invoked.
+    The target or its effective supervisor may set these values.
+
+    Unreadable memory causes a panic. The call writes WHO to r7 when the
+    target is missing, HUH for an unauthorized caller, and OK on success.
     """
-    GP-0.8.0-section:B.7 (Ω_U) | Accumulate host function: upgrade.
-
-    Upgrade the code of the service.
-    code_hash: The hash of the code to upgrade to, to be found in the service's preimage store.
-    min_item_gas: The minimum gas required to be set aside for the accumulation of a single Work
-    Item in the new service.
-    min_memo_gas: The minimum gas required to be set aside for any single transfer of funds and
-    corresponding processing of a memo in the new service.
-    --------------------------
-    Updates codehash and gas limits for a service account
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"UPGRADE", "accumulate")
-    o = int(registers[7])  # offset for service codehash (UInt32 for memory)
-    g = registers[8]  # gas_limit_accumulate (UInt64)
-    m = registers[9]  # gas_limit_on_transfer (UInt64)
-
-    service_id = x.context.service_account_id
-    service_account = x.context.state_context.services.retrieve_service_account(service_id)
-
+    caller = x.context.service_account_id
+    target, address, accumulate_gas, transfer_gas = map(int, registers[7:11])
+    target = caller if target == SELF else target
     try:
-        code_hash = memory.read_bytes(o, 32)
+        code_hash = memory.read_bytes(address, 32)
     except PVMMemoryError:
-        code_hash = None # GP: c = ∇
-
-    if code_hash is None:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("UPGRADE PANIC", "")
-    else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.OK.value
+        return
+    services = x.context.state_context.services
+    try:
+        account = services.retrieve_service_account(target)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.WHO)
+    if caller not in (target, services.effective_supervisor(target, account)):
+        return _return_result(invocation_output, HostCallResult.HUH)
 
-        service_account.code_hash = code_hash
-        service_account.gas_limit_accumulate = g
-        service_account.gas_limit_on_transfer = m
-
-        x.context.state_context.services.store_service_account(service_id, service_account)
-        logger and logger.hc_log("UPGRADE OK", f"code_hash={code_hash} ")
+    account.code_hash = code_hash
+    account.gas_limit_accumulate = accumulate_gas
+    account.gas_limit_on_transfer = transfer_gas
+    services.store_service_account(target, account)
+    x.context.modified_accounts.add(target)
+    _return_result(invocation_output, HostCallResult.OK)
 
 
 def hc_transfer(
@@ -486,106 +433,97 @@ def hc_transfer(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_T) | Move service funds (host call 22).
+
+    Registers r7 through r12 give the source ID, destination ID, balance mode,
+    amount, forwarded gas, and memo pointer. Either ID may be 2**64 - 1
+    to select the caller. A zero memo pointer requests an immediate transfer.
+    A nonzero pointer supplies a 128-byte memo for a deferred transfer.
+
+    Modes 0 and 2 debit the regular source balance, and modes 1 and 3 debit
+    its supervisor balance. Modes 0 and 1 credit the regular destination
+    balance, and modes 2 and 3 credit its supervisor balance. The source or
+    its effective supervisor can debit the regular balance. Only the effective
+    supervisor can debit its supervisor balance. Immediate transfers also
+    require the destination or its effective supervisor as caller. An immediate
+    transfer within a single account must move funds between its two balances.
+    A successful deferred transfer sets aside gas for the receiver's memo.
+
+    Unreadable memory causes a panic. The call writes WHO to r7 for a missing
+    account, HUH for invalid mode or authority, and LOW for forwarded gas
+    below the receiver's minimum. It writes CASH if either source balance
+    would be negative or their sum would fall below the source's threshold,
+    and OK on success. A gas budget too small for the applicable charges
+    causes an out-of-gas exit.
     """
-    GP-0.8.0-section:B.7 (Ω_T) | Accumulate host function: transfer.
-
-    Transfer data and/or funds to another service asynchronously.
-    destination: The ID of the service to transfer to. This service must exist at present.
-    amount: The amount of funds to transfer to the destination service. Reducing the services
-    balance by this amount must not result in it falling below the minimum balance required.
-    gas_limit: The amount of gas to set aside for the processing of the transfer by the
-    destination service. This must be at least the service's min_memo_gas. The
-    effective gas cost of this call is increased by this amount.
-    memo: A piece of data to give the destination service.
-    --------------------------
-    Creates a new transfer and add to the deferred transfers
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"TRANSFER", "accumulate")
-
-    d = registers[7]     # destination (UInt64, will be truncated to ServiceIndex)
-    a = registers[8]     # amount (UInt64)
-    l = registers[9]     # gas_limit (UInt64)
-    o = int(registers[10])  # offset for memo (UInt32 for memory)
-
-    service_id = x.context.service_account_id
-    service_account = x.context.state_context.services.retrieve_service_account(service_id)
-    try:
-        dest_service_account = x.context.state_context.services.retrieve_service_account(d)   #GP: bold_d
-    except StateKeyNoResult:
-        dest_service_account = None
-
-    try:
-        m = memory.read_bytes(o, SIZE_TRANSFER_MEMO)   # Transaction Memo (blob)
-        # GP: bold_t
-        transfer = DeferredTransfer(
-            sender=service_id,
-            receiver=d,
-            amount=a,
-            memo=m,
-            gas_limit=l,
-        )
-        b = service_account.balance - a
-    except PVMMemoryError:
-        transfer = None
-        b = None
-
-    # B.7 charges forwarded gas whenever the transfer is valid, even if the
-    # caller cannot cover the base cost. No account or register changes on OOG.
-    forwarded = int(l) if (transfer is not None and dest_service_account is not None
-                           and l >= dest_service_account.gas_limit_on_transfer
-                           and b >= service_account.threshold_balance) else 0
-    invocation_output.gas_limit = int(invocation_output.gas_limit) - 575 - forwarded
-    if invocation_output.gas_limit < 0:
+    logger and logger.hc_regs("TRANSFER", "accumulate")
+    gas = int(invocation_output.gas_limit)
+    base_cost = 575
+    invocation_output.gas_limit = max(0, gas - base_cost)
+    if gas < base_cost:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.out_of_gas)
         return
 
-    if transfer is None:
+    caller = x.context.service_account_id
+    source, target, mode, amount, gas_limit, address = map(int, registers[7:13])
+    source = caller if source == SELF else source
+    target = caller if target == SELF else target
+    try:
+        memo = memory.read_bytes(address, SIZE_TRANSFER_MEMO) if address else None
+    except PVMMemoryError:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        t = 0
+        return
 
-    elif dest_service_account is None:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.WHO.value
-        t = 0
-        logger and logger.hc_log("TRANSFER WHO", f"sender={transfer.sender} receiver={transfer.receiver} amount={transfer.amount} t={t}")
+    services = x.context.state_context.services
+    try:
+        sender = services.retrieve_service_account(source)
+        receiver = sender if source == target else services.retrieve_service_account(target)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.WHO)
+    protected_source = mode in (1, 3)
+    protected_target = mode in (2, 3)
+    source_supervisor = services.effective_supervisor(source, sender)
+    can_debit = caller == source_supervisor or (caller == source and not protected_source)
+    can_credit = memo is not None or (
+        caller in (target, services.effective_supervisor(target, receiver))
+        and (source != target or mode in (1, 2))
+    )
+    if mode > 3 or not can_debit or not can_credit:
+        return _return_result(invocation_output, HostCallResult.HUH)
+    if memo is not None and gas_limit < receiver.gas_limit_on_transfer:
+        return _return_result(invocation_output, HostCallResult.LOW)
 
-    elif l < dest_service_account.gas_limit_on_transfer:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.LOW.value
-        t = 0
-        logger and logger.hc_log("TRANSFER LOW", f"sender={transfer.sender} receiver={transfer.receiver} amount={transfer.amount} t={t}")
-
-    elif b < service_account.threshold_balance:   # insufficient funds
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.CASH.value
-        t = 0
-        logger and logger.hc_log("TRANSFER CASH", f"sender={transfer.sender} receiver={transfer.receiver} amount={transfer.amount} t={t}")
-
+    if protected_source:
+        sender.supervisor_balance -= amount
     else:
-        t = l
+        sender.balance -= amount
+    if memo is None:
+        if protected_target:
+            receiver.supervisor_balance += amount
+        else:
+            receiver.balance += amount
+    if (sender.balance < 0 or sender.supervisor_balance < 0
+            or sender.balance + sender.supervisor_balance < sender.threshold_balance):
+        return _return_result(invocation_output, HostCallResult.CASH)
 
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.OK.value
+    if memo is not None:
+        remaining = invocation_output.gas_limit - gas_limit
+        invocation_output.gas_limit = max(0, remaining)
+        if remaining < 0:
+            invocation_output.exit_condition = ExitCondition(reason=ExitReason.out_of_gas)
+            return
+        x.context.deferred_transfers.append(DeferredTransfer(
+            sender=source, receiver=target, to_supervisor_balance=protected_target,
+            amount=amount, memo=memo, gas_limit=gas_limit,
+        ))
+    elif source != target:
+        services.store_service_account(target, receiver)
+        x.context.modified_accounts.add(target)
 
-        service_account.balance = b
-        x.context.deferred_transfers.append(transfer)
-
-        x.context.state_context.services.store_service_account(service_id, service_account)
-
-        logger and logger.hc_log("TRANSFER OK", f"sender={transfer.sender} receiver={transfer.receiver} amount={transfer.amount} t={t}")
+    services.store_service_account(source, sender)
+    x.context.modified_accounts.add(source)
+    _return_result(invocation_output, HostCallResult.OK)
 
 
 @hostcall(458)
@@ -594,92 +532,35 @@ def hc_eject(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_J) | Remove an empty service (host call 23).
+
+    Register r7 gives the target service ID. The caller must be its effective
+    supervisor. The target must be another service, have no footprint items,
+    and have been created before the current slot. On success, the call moves
+    both target balances into the caller's regular balance and deletes the
+    target account.
+
+    The call writes WHO to r7 for a missing target, HUH if the caller or
+    target fails an ejection requirement, and OK on success.
     """
-    GP-0.8.0-section:B.7 (Ω_J) | Accumulate host function: eject.
-
-    Remove the target zombie service, drop its final preimage item code_hash and transfer
-    remaining balance to this service.
-    target: The ID of a zombie service which nominated the caller service as its ejector.
-    code_hash: The hash of the only preimage item of the target service. It must be
-    unrequested and droppable.
-    Target must therefore satisfy several requirements:
-    - it should have a code hash which is simply the LE32-encoding of the caller service's ID;
-    - it should have only one preimage lookup item, code_hash;
-    - it should have nothing in its storage.
-    --------------------------
-    Performs an ejection of a Service Account's preimage
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"EJECT", "accumulate")
-    d = registers[7]  # destination service (UInt64)
-    o = int(registers[8])  # memory offset (UInt32)
-
-    # gp: h
+    caller = x.context.service_account_id
+    target = int(registers[7])
+    services = x.context.state_context.services
     try:
-        preimage_hash = memory.read_bytes(o, 32)
-    except PVMMemoryError:
-        preimage_hash = None
+        account = services.retrieve_service_account(target)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.WHO)
+    if (target == caller or caller != services.effective_supervisor(target, account)
+            or account.creation_slot == x.timeslot or account.footprint_storage_items):
+        return _return_result(invocation_output, HostCallResult.HUH)
 
-    state = x.context.state_context
-    service_id = x.context.service_account_id
-    service_account = x.context.state_context.services.retrieve_service_account(service_id)
-
-    l = None
-    updated_balance = None
-    preimage_availability = None
-    eject_service_account = None  # GP: bold_d
-
-    if preimage_hash is not None and d != service_id:
-        try:
-            eject_service_account = state.services.retrieve_service_account(d)
-            l = max(81, eject_service_account.footprint_storage_bytes) - 81
-            updated_balance = service_account.balance + eject_service_account.balance
-            try:
-                preimage_availability = state.services.retrieve_preimage_availability(d, preimage_hash, l)
-            except StateKeyNoResult:
-                preimage_availability = None
-        except StateKeyNoResult as e:
-            eject_service_account = None  #GP: bold_d = ∇
-
-    if preimage_hash is None:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("EJECT PANIC", f"")
-    elif eject_service_account is None or eject_service_account.code_hash != int(service_id).to_bytes(length=32, byteorder="little"):
-        # Note: eject service grants eject by setting code_hash to current service_id
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.WHO.value
-        logger and logger.hc_log("EJECT WHO", f"")
-    elif eject_service_account.footprint_storage_items != 2 or preimage_availability is None:
-        # Note: if this storage_account emptied and the preimage exists
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        logger and logger.hc_log("EJECT HUH", f"preimage_availability={preimage_availability}")
-    elif len(preimage_availability) == 2 and preimage_availability[1] < x.timeslot - PREIMAGE_EXPUNGE_TIMESLOTS:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.OK.value
-
-        state.services.delete_preimage(d, preimage_hash)
-        state.services.delete_preimage_availability(d, preimage_hash, l)
-        state.services.delete_service_account(d)
-        service_account.balance = updated_balance
-        state.services.store_service_account(service_id, service_account)
-        logger and logger.hc_log("EJECT OK", f"preimage_availability={preimage_availability} d={d} preimage_hash={preimage_hash.hex()} l={l} updated_balance={updated_balance}")
-    else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        logger and logger.hc_log("EJECT HUH", f"preimage_availability={preimage_availability} d={d} preimage_hash={preimage_hash.hex()} l={l} updated_balance={updated_balance}")
+    beneficiary = services.retrieve_service_account(caller)
+    beneficiary.balance += account.balance + account.supervisor_balance
+    services.store_service_account(caller, beneficiary)
+    services.delete_service_account(target)
+    x.context.modified_accounts.update((caller, target))
+    _return_result(invocation_output, HostCallResult.OK)
 
 
 @hostcall(643)
@@ -688,91 +569,45 @@ def hc_query(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_Q) | Query preimage availability (host call 24).
+
+    Register r7 gives the target service ID (2**64 - 1 selects the caller),
+    r8 points to the 32-byte preimage hash, and r9 gives the preimage length.
+    A history of zero, one, two, or three slots means pending, available,
+    unavailable, or available again, respectively. For a known request, the
+    low and high 32 bits of r7 contain the history length and first slot.
+    The low and high 32 bits of r8 contain the second and third slots. Absent
+    slots are zero.
+
+    The call writes HUH to r7 for a length of 2**32 - 2 or greater, WHO for
+    a missing service, and NONE with r8 set to zero for a missing request.
+    Unreadable hash memory causes a panic.
     """
-    GP-0.8.0-section:B.7 (Ω_Q) | Accumulate host function: query.
-
-    Query the status of a preimage.
-    hash: The hash of the preimage to be queried.
-    length: The length of the preimage to be queried.
-    Returns Some if hash/length has an active solicitation outstanding or None if not.
-    Status values indicate: 0=requested, 1=available, 2=unavailable, 3=re-available.
-    --------------------------
-    Determines the availability of a preimage
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"QUERY", "accumulate")
-    if int(registers[8]) >= U32_MAX:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        return
-    o = int(registers[7])  # memory offset (UInt32)
-    preimage_length = registers[8]  # preimage length (UInt64)
-
-    service_id = x.context.service_account_id
-
-    # GP: h
+    caller = x.context.service_account_id
+    target, address, length = map(int, registers[7:10])
+    target = caller if target == SELF else target
+    if length >= PREIMAGE_LENGTH_BOUND:
+        return _return_result(invocation_output, HostCallResult.HUH)
     try:
-        preimage_hash = memory.read_bytes(o, 32)
-        # GP: bold_a
-        try:
-            # GP: (xs)l[h,z] == bold_a
-            preimage_availability = x.context.state_context.services.retrieve_preimage_availability(
-                service_id,
-                preimage_hash,
-                preimage_length
-            )
-        except StateKeyNoResult as e:
-            preimage_availability = None
+        preimage_hash = memory.read_bytes(address, 32)
     except PVMMemoryError:
-        preimage_hash = None
-
-    if preimage_hash is None:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("QUERY PANIC", f"")
-    elif preimage_availability is None:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+        return
+    services = x.context.state_context.services
+    if not services.service_exists(target):
+        return _return_result(invocation_output, HostCallResult.WHO)
+
+    invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    try:
+        history = services.retrieve_preimage_availability(target, preimage_hash, length)
+    except StateKeyNoResult:
         invocation_output.registers[7] = HostCallResult.NONE.value
         invocation_output.registers[8] = 0
-        logger and logger.hc_log("QUERY NONE", f"r7={registers[7]} (NONE) r8={registers[8]}")
-    elif len(preimage_availability) == 0:
-        # Note: Marked as requested
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = 0
-        invocation_output.registers[8] = 0
-        logger and logger.hc_log("QUERY 0", f"r7={registers[7]} r8={registers[8]}")
-    elif len(preimage_availability) == 1:
-        # Note: Marked as available
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = 1 + 2 ** 32 * preimage_availability[0]
-        invocation_output.registers[8] = 0
-        logger and logger.hc_log(f"QUERY 1", f"r7={registers[7]} r8={registers[8]}")
-    elif len(preimage_availability) == 2:
-        # Note: Marked as unavailable
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = 2 + 2 ** 32 * preimage_availability[0]
-        invocation_output.registers[8] = preimage_availability[1]
-        logger and logger.hc_log(f"QUERY 2", f"r7={registers[7]} r8={registers[8]}")
-    elif len(preimage_availability) == 3:
-        # Note: Marked as re-available
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = 3 + 2 ** 32 * preimage_availability[0]
-        invocation_output.registers[8] = preimage_availability[1] + 2 ** 32 * preimage_availability[2]
-        logger and logger.hc_log(f"QUERY 3", f"r7={registers[7]} r8={registers[8]}")
-    else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("QUERY PANIC", f"")
+        return
+    first, second, third = (list(history) + [0] * 3)[:3]
+    invocation_output.registers[7] = len(history) + U32_MAX * first
+    invocation_output.registers[8] = second + U32_MAX * third
 
 
 @hostcall(2193)
@@ -781,101 +616,55 @@ def hc_solicit(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_S) | Request a preimage (host call 25).
+
+    Register r7 gives the target service ID (2**64 - 1 selects the caller),
+    r8 points to the 32-byte preimage hash, and r9 gives the preimage length.
+    The target or its effective supervisor may create a pending request with
+    an empty history, or make a preimage with a two-slot history available
+    again by appending the current slot. A new request increases the storage
+    footprint and can raise the balance threshold.
+
+    Unreadable hash memory causes a panic. The call writes WHO to r7 for a
+    missing service, HUH for a length of 2**32 - 2 or greater, an unauthorized
+    caller, or an incompatible history, and FULL if the footprint is out of
+    range or the combined balances cannot cover it. Success writes OK.
     """
-    GP-0.8.0-section:B.7 (Ω_S) | Accumulate host function: solicit.
-
-    Request that preimage data be available for lookup.
-    hash: The hash of the preimage to be made available.
-    length: The length of the preimage to be made available.
-    Returns Ok on success or Err if the request failed.
-    A preimage may only be solicited once for any service and soliciting a preimage raises the
-    minimum balance required to be held by the service.
-    --------------------------
-    Modifies the preimage availability lookup (requests a preimage to be made available)
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"SOLICIT", "accumulate")
-    if int(registers[8]) >= U32_MAX:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        return
-
-    state = x.context.state_context
-    service_id = x.context.service_account_id
-    service_account = x.context.state_context.services.retrieve_service_account(service_id) # GP: bold_a
-
-    o = int(registers[7])  # memory offset (UInt32)
-    preimage_length = registers[8]    # GP: z (UInt64)
-
-    #GP: h
+    caller = x.context.service_account_id
+    target, address, length = map(int, registers[7:10])
+    target = caller if target == SELF else target
+    if length >= PREIMAGE_LENGTH_BOUND:
+        return _return_result(invocation_output, HostCallResult.HUH)
     try:
-        preimage_hash = memory.read_bytes(o, 32)
-
-        try:
-            # GP: bold_a
-            preimage_availability = state.services.retrieve_preimage_availability(
-                service_id,
-                preimage_hash,
-                preimage_length
-            )
-
-        except StateKeyNoResult:
-            preimage_availability = None
-
-            # preimage is being requested that is not already present in storage
-            service_account.update_footprint_add_preimage(preimage_length)
-
+        preimage_hash = memory.read_bytes(address, 32)
     except PVMMemoryError:
-        preimage_hash = None #GP: h = ∇
-        preimage_availability = None
-
-    if preimage_hash is None:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("SOLICIT PANIC", f"")
-    elif preimage_availability is not None and len(preimage_availability) != 2:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        logger and logger.hc_log("SOLICIT HUH", f"h={preimage_hash} newvalue={preimage_availability}")
-    elif service_account.balance < service_account.threshold_balance:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.FULL.value
-        logger and logger.hc_log("SOLICIT FULL", f"h={preimage_hash} newvalue={preimage_availability}")
+        return
+    services = x.context.state_context.services
+    try:
+        account = services.retrieve_service_account(target)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.WHO)
+    if caller not in (target, services.effective_supervisor(target, account)):
+        return _return_result(invocation_output, HostCallResult.HUH)
+
+    try:
+        history = services.retrieve_preimage_availability(target, preimage_hash, length)
+    except StateKeyNoResult:
+        history = []
+        account.update_footprint_add_preimage(length)
     else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.OK.value
+        if len(history) != 2:
+            return _return_result(invocation_output, HostCallResult.HUH)
+        history = [*history, x.timeslot]
 
-        if preimage_availability is None:
-
-            state.services.store_preimage_availability(
-                service_id,
-                preimage_hash,
-                preimage_length,
-                []
-            )
-
-        elif len(preimage_availability) == 2:
-            state.services.store_preimage_availability(
-                service_id,
-                preimage_hash,
-                preimage_length,
-                preimage_availability + [x.timeslot]
-            )
-
-        state.services.store_service_account(service_id, service_account)
-
-        logger and logger.hc_log("SOLICIT OK", f"h={preimage_hash.hex()} newvalue={preimage_availability}")
+    if not account.can_cover_footprint():
+        return _return_result(invocation_output, HostCallResult.FULL)
+    services.store_service_account(target, account)
+    services.store_preimage_availability(target, preimage_hash, length, history)
+    x.context.modified_accounts.add(target)
+    _return_result(invocation_output, HostCallResult.OK)
 
 
 @hostcall(3250)
@@ -884,106 +673,62 @@ def hc_forget(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_F) | End or expunge a preimage request (host call 26).
+
+    Register r7 gives the target service ID (2**64 - 1 selects the caller),
+    r8 points to the 32-byte preimage hash, and r9 gives the preimage length.
+    The target or its effective supervisor may cancel a pending request,
+    mark an available preimage unavailable, or expunge a preimage after its
+    retention period. Cancellation removes the empty history. Marking a
+    one-slot history unavailable appends the current slot.
+
+    A two-slot history is expunged with its preimage once the second slot
+    precedes the current slot by more than the retention period. A three-slot
+    history with the same condition becomes the third slot paired with the
+    current slot. Removing a request decreases the service footprint.
+
+    Unreadable hash memory causes a panic. The call writes WHO to r7 for a
+    missing service, HUH for a length of 2**32 - 2 or greater, an unauthorized
+    caller, a missing request, or an unexpired retention period, and OK
+    on success.
     """
-    GP-0.8.0-section:B.7 (Ω_F) | Accumulate host function: forget.
-
-    No longer request that preimage data be available for lookup, or drop preimage data once time limit has passed.
-    hash: The hash of the preimage to be forgotten.
-    length: The length of the preimage to be forgotten.
-    Returns Ok on success or Err if the request failed.
-    This function is used twice in the lifetime of a requested preimage; once to indicate that the preimage is no longer
-    needed and again to "clean up" the preimage once the required duration has passed. Whether it does one or the other
-    is determined by the current state of the preimage request.
-    --------------------------
-    Deletes PreimageAvailability (status queue)
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-    logger and logger.hc_regs(f"FORGET", "accumulate")
-    if int(registers[8]) >= U32_MAX:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        return
-    o = int(registers[7])  # memory offset (UInt32)
-    preimage_length = registers[8]  #GP: z (UInt64)
-
-    state = x.context.state_context
-    service_id = x.context.service_account_id
-    service_account = x.context.state_context.services.retrieve_service_account(service_id) # GP: bold_a
-
-    #GP: h
+    caller = x.context.service_account_id
+    target, address, length = map(int, registers[7:10])
+    target = caller if target == SELF else target
+    if length >= PREIMAGE_LENGTH_BOUND:
+        return _return_result(invocation_output, HostCallResult.HUH)
     try:
-        preimage_hash = memory.read_bytes(o, 32)
-
-        timeslot = x.timeslot  # GP: t
-        # Note: x & y & w refer to the cardinality of the preimage_availability dictionary, see 9.2.2 EQ9.7
-        preimage_updated = False  # GP: bold_a = ∇
-
-        try:
-            preimage_availability = state.services.retrieve_preimage_availability(
-                service_id,
-                preimage_hash,
-                preimage_length
-            )
-
-            preimage_cardinality = len(preimage_availability)
-            if preimage_cardinality == 0 or preimage_cardinality == 2 and preimage_availability[1] < (
-                    timeslot - PREIMAGE_EXPUNGE_TIMESLOTS):
-
-                state.services.delete_preimage_availability(service_id, preimage_hash, preimage_length)
-                state.services.delete_preimage(service_id, preimage_hash)
-                # Update footprint
-                service_account.update_footprint_remove_preimage(preimage_length)
-                state.services.store_service_account(service_id, service_account)
-
-                preimage_updated = True
-            elif preimage_cardinality == 1:
-
-                state.services.store_preimage_availability(
-                    service_id,
-                    preimage_hash,
-                    preimage_length,
-                    preimage_availability + [timeslot]
-                )
-                preimage_updated = True
-            elif preimage_cardinality == 3 and preimage_availability[1] < (timeslot - PREIMAGE_EXPUNGE_TIMESLOTS):
-
-                # Note: reset unreferenced preimage expunge time with current timeslot
-                state.services.store_preimage_availability(
-                    service_id,
-                    preimage_hash,
-                    preimage_length,
-                    [preimage_availability[2], timeslot]
-                )
-                preimage_updated = True
-        except StateKeyNoResult:
-            pass
-
+        preimage_hash = memory.read_bytes(address, 32)
     except PVMMemoryError:
-        preimage_hash = None #GP: h = ∇
-
-    if preimage_hash is None:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("FORGET PANIC", f"")
-    elif preimage_updated is False:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        logger and logger.hc_log("FORGET HUH", f"preimage_hash={preimage_hash.hex()}")
+        return
+    services = x.context.state_context.services
+    try:
+        account = services.retrieve_service_account(target)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.WHO)
+    if caller not in (target, services.effective_supervisor(target, account)):
+        return _return_result(invocation_output, HostCallResult.HUH)
+    try:
+        history = services.retrieve_preimage_availability(target, preimage_hash, length)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.HUH)
+
+    if not history or (len(history) == 2 and history[1] < x.timeslot - PREIMAGE_EXPUNGE_TIMESLOTS):
+        services.delete_preimage_availability(target, preimage_hash, length)
+        if history:
+            services.delete_preimage(target, preimage_hash)
+        account.update_footprint_remove_preimage(length)
+    elif len(history) == 1:
+        services.store_preimage_availability(target, preimage_hash, length, [history[0], x.timeslot])
+    elif len(history) == 3 and history[1] < x.timeslot - PREIMAGE_EXPUNGE_TIMESLOTS:
+        services.store_preimage_availability(target, preimage_hash, length, [history[2], x.timeslot])
     else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.OK.value
-        logger and logger.hc_log("FORGET OK", f"preimage_hash={preimage_hash.hex()}")
+        return _return_result(invocation_output, HostCallResult.HUH)
+    services.store_service_account(target, account)
+    x.context.modified_accounts.add(target)
+    _return_result(invocation_output, HostCallResult.OK)
 
 
 @hostcall(98)
@@ -992,29 +737,15 @@ def hc_yield(
         memory: PVMMemory,
         x: AccumulateInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
-    """
-    GP-0.8.0-section:B.7 (Ω_Taurus) | Accumulate host function: yield.
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 | Set the default Accumulate result (host call 27).
 
-    Set the default result hash of Accumulation.
-    hash: The hash to be used as the Accumulation result.
-    This value will be returned from Accumulation on success. It may be overridden by further calls to this function or
-    by explicitly returning Some value from the Service::accumulate function. The checkpoint function may be used after
-    a call to this function to ensure that this value is returned in the case of an irregular termination.
-    --------------------------
-    Sets the invocation output given what is put in pvm memory
+    Register r7 points to the 32-byte result hash. A later yield or an
+    explicit 32-byte Accumulate return can override this default. Equation
+    (B.12) preserves a checkpointed yield on a panic or out-of-gas exit.
 
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    x: AccumulateInvocationContext
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
+    Unreadable hash memory causes a panic. Success stores the hash in the
+    invocation context and writes OK to r7.
     """
     logger and logger.hc_regs(f"YIELD", "accumulate")
     o = registers[7]
@@ -1043,88 +774,38 @@ def hc_provide(
         services: ServicesState,
         service_id: int,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None) -> None:
+    """GP-0.8.1-section:B.5.3 | Provide a requested preimage (host call 28).
+
+    Register r7 gives the target service ID (2**64 - 1 selects the invoking
+    service ID), r8 points to the preimage bytes, and r9 gives their length.
+    A zero length supplies empty bytes without reading memory. The target
+    must have an empty history for the supplied hash and length.
+    Success records the service and bytes in the Accumulate context.
+    Equations (12.21) and (12.22) integrate the preimage if the request
+    remains eligible after merging the invocation results.
+
+    Unreadable preimage memory causes a panic. The call writes WHO to r7 for
+    a missing target, HUH for a length of 2**32 - 2 or greater, a request
+    without an empty history, or a duplicate provision in this invocation,
+    and OK when it stages the preimage.
     """
-    GP-0.8.0-section:B.7 (Ω_Aries) | Accumulate host function: provide.
-
-    Provides a preimage for specified service ID
-
-    Parameters
-    ----------
-    registers: List[int]
-    memory: PVMMemory
-    ctx_in: AccumulateInvocationContext
-    services: ServicesState
-    service_id: int
-    invocation_output: InvocationMutationOutput
-    logger: PVMLogger
-
-    Returns
-    ----------
-    None
-    """
-
-    logger and logger.hc_regs(f"PROVIDE", "accumulate")
-    if int(registers[9]) >= U32_MAX:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        return
-    preimage_address = registers[8] # GP: o
-    preimage_length = registers[9]  # GP: z
-
-    # GP: s*
-    if registers[7] == 2 ** 64 - 1:
-        service_account_id = service_id
-    else:
-        service_account_id = registers[7]
-
-    # GP: i
-    if memory.is_accessible(preimage_address, preimage_length, MEM_R):
-        preimage_blob = memory.read_bytes(preimage_address, preimage_length)
-    else:
-        preimage_blob = None
-
-    # GP: bold_a
+    target, address, length = map(int, registers[7:10])
+    target = service_id if target == SELF else target
+    if length >= PREIMAGE_LENGTH_BOUND:
+        return _return_result(invocation_output, HostCallResult.HUH)
     try:
-        service_account = services.retrieve_service_account(service_account_id)
-    except StateKeyNoResult:
-        service_account = None  # bold_a = ∅
-
-    # GP: A_l[(H(i), z)]
-    if preimage_blob is not None:
-        try:
-            preimage_availability = services.retrieve_preimage_availability(
-                service_account_id, blake2b_256_hash(preimage_blob), preimage_length
-            )
-        except StateKeyNoResult:
-            preimage_availability = None
-    else:
-        preimage_availability = None
-
-    if preimage_blob is None:
+        preimage = memory.read_bytes(address, length) if length else b''
+    except PVMMemoryError:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("PROVIDE PANIC", f"")
-
-    elif service_account is None:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.WHO.value
-        logger and logger.hc_log("PROVIDE WHO", f"")
-
-    elif preimage_availability != []:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        logger and logger.hc_log("PROVIDE HUH", f"")
-
-    elif (service_account_id, preimage_blob) in ctx_in.context.preimages:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.HUH.value
-        logger and logger.hc_log("PROVIDE HUH", f"")
-
-    else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = HostCallResult.OK.value
-
-        # Add preimage to invocation context
-        ctx_in.context.preimages.append((service_account_id, preimage_blob))
-
-        logger and logger.hc_log("PROVIDE OK", f"h={format_hash(blake2b_256_hash(preimage_blob))}")
+        return
+    if not services.service_exists(target):
+        return _return_result(invocation_output, HostCallResult.WHO)
+    try:
+        history = services.retrieve_preimage_availability(target, blake2b_256_hash(preimage), length)
+    except StateKeyNoResult:
+        return _return_result(invocation_output, HostCallResult.HUH)
+    if history or (target, preimage) in ctx_in.context.preimages:
+        return _return_result(invocation_output, HostCallResult.HUH)
+    ctx_in.context.preimages.append((target, preimage))
+    _return_result(invocation_output, HostCallResult.OK)

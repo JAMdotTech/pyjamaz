@@ -543,6 +543,7 @@ class PVMInterpreter:
         if not self.code_valid or int(pc) not in self.inst_pos:
             self.status = ExitReason.panic.value
             self.exit_value = None
+            self.gas_paid = False
             return
 
         # Note: we cache attribute lookups and globals to locals for the pvm hot loop
@@ -676,6 +677,6 @@ class PVMInterpreter:
         self.status = status
         self.skip_len = skip_len
         self.inst_nr = inst_nr
-        self.current_block_start = current_block_start
+        self.current_block_start = None if status in (exit_panic, ExitReason.halt.value) else current_block_start
 
         self._sync_memory()

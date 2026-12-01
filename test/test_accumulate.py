@@ -44,6 +44,31 @@ def reformat_work_report(work_report_data: dict) -> dict:
     }
     return work_report_data
 
+def vector_account(data):
+    service = data["service"]
+    return ServiceAccount(
+        code_hash=bytes.fromhex(service["code_hash"][2:]),
+        supervisor=service["supervisor"],
+        supervisor_creation_slot=service["supervisor_creation_slot"],
+        balance=service["balance"],
+        supervisor_balance=service["supervisor_balance"],
+        gas_limit_accumulate=service["min_item_gas"],
+        gas_limit_on_transfer=service["min_memo_gas"],
+        footprint_storage_items=service["items"],
+        footprint_storage_bytes=service["bytes"],
+        deposit_offset=service["deposit_offset"],
+        creation_slot=service["creation_slot"],
+        last_accumulation_slot=service["last_accumulation_slot"],
+        parent_service=service["parent_service"],
+        storage_items={bytes.fromhex(p["key"][2:]): bytes.fromhex(p["value"][2:]) for p in data["storage"]},
+        preimages={bytes.fromhex(p["hash"][2:]): bytes.fromhex(p["blob"][2:]) for p in data["preimage_blobs"]},
+        preimage_availability={
+            (bytes.fromhex(p["key"]["hash"][2:]), p["key"]["length"]): p["value"]
+            for p in data["preimage_requests"]
+        },
+    )
+
+
 class TestAccumulate(unittest.IsolatedAsyncioTestCase):
 
 
@@ -98,59 +123,16 @@ class TestAccumulate(unittest.IsolatedAsyncioTestCase):
         pre_services.set_state_storage(self.app_context.state_storage)
         pre_services.pending_changes = PendingChanges()
 
-        for s in test_vector["pre_state"]["accounts"]:
-            pre_services.store_service_account(
-                s["id"], ServiceAccount.from_json(
-                    {
-                        "code_hash": bytes.fromhex(s["data"]["service"]["code_hash"][2:]),
-                        "balance": s["data"]["service"]["balance"],
-                        "gas_limit_accumulate": s["data"]["service"]["min_item_gas"],
-                        "gas_limit_on_transfer": s["data"]["service"]["min_memo_gas"],
-                        "footprint_storage_items": s["data"]["service"]["items"],
-                        "footprint_storage_bytes": s["data"]["service"]["bytes"],
-                        "deposit_offset": s["data"]["service"]["deposit_offset"],
-                        "creation_slot": s["data"]["service"]["creation_slot"],
-                        "last_accumulation_slot": s["data"]["service"]["last_accumulation_slot"],
-                        "parent_service": s["data"]["service"]["parent_service"],
-                        "storage_items": {},
-                        "preimages": {},
-                        "preimage_availability": {},  # Note: done as a post processing step
-                        "threshold_balance": 0
-                    }
-                ))
-
-            pre_services.store_service_account(s["id"], ServiceAccount.from_json({
-                "code_hash": bytes.fromhex(s["data"]["service"]["code_hash"][2:]),
-                "balance": s["data"]["service"]["balance"],
-                "gas_limit_accumulate": s["data"]["service"]["min_item_gas"],
-                "gas_limit_on_transfer": s["data"]["service"]["min_memo_gas"],
-                "footprint_storage_items": s["data"]["service"]["items"],
-                "footprint_storage_bytes": s["data"]["service"]["bytes"],
-                "deposit_offset": s["data"]["service"]["deposit_offset"],
-                "creation_slot": s["data"]["service"]["creation_slot"],
-                "last_accumulation_slot": s["data"]["service"]["last_accumulation_slot"],
-                "parent_service": s["data"]["service"]["parent_service"],
-                "storage_items": {},
-                "preimages": {},
-                "preimage_availability": {}, #Note: done as a post processing step
-                "threshold_balance": 0
-            }), save_to_tx=True)
-
-            for p in s['data']['storage']:
-                pre_services.store_storage_item(s["id"], bytes.fromhex(p["key"][2:]), bytes.fromhex(p['value'][2:]))
-                pre_services.store_storage_item(s["id"], bytes.fromhex(p["key"][2:]), bytes.fromhex(p['value'][2:]), save_to_tx=True)
-
-            for p in s['data']['preimage_blobs']:
-                pre_services.store_preimage(s["id"], bytes.fromhex(p['blob'][2:]))
-                pre_services.store_preimage(s["id"], bytes.fromhex(p['blob'][2:]), save_to_tx=True)
-
-            preimage_requests = s['data']['preimage_requests']
-            for p in preimage_requests:
-                si_key = bytes.fromhex(p['key']['hash'][2:])
-                si_len = p['key']['length']
-
-                pre_services.store_preimage_availability(s["id"], si_key, si_len, p["value"])
-                pre_services.store_preimage_availability(s["id"], si_key, si_len, p["value"], save_to_tx=True)
+        for entry in test_vector["pre_state"]["accounts"]:
+            service_id = entry["id"]
+            account = vector_account(entry["data"])
+            pre_services.store_service_account(service_id, account, save_to_tx=True)
+            for key, value in account.storage_items.items():
+                pre_services.store_storage_item(service_id, key, value, save_to_tx=True)
+            for preimage in account.preimages.values():
+                pre_services.store_preimage(service_id, preimage, save_to_tx=True)
+            for (digest, size), slots in account.preimage_availability.items():
+                pre_services.store_preimage_availability(service_id, digest, size, slots, save_to_tx=True)
 
         pre_services.add_pending_changes()
 
@@ -179,36 +161,10 @@ class TestAccumulate(unittest.IsolatedAsyncioTestCase):
             {"accumulation_history": test_vector["post_state"]["accumulated"]}
         )
 
-        post_services = ServicesState.from_json(
-            {
-                "services": {
-                        s["id"]: {
-                        "code_hash": bytes.fromhex(s["data"]["service"]["code_hash"][2:]),
-                        "balance": s["data"]["service"]["balance"],
-                        "gas_limit_accumulate": s["data"]["service"]["min_item_gas"],
-                        "gas_limit_on_transfer": s["data"]["service"]["min_memo_gas"],
-                        "footprint_storage_items": s["data"]["service"]["items"],
-                        "footprint_storage_bytes": s["data"]["service"]["bytes"],
-                        "threshold_balance": 0,
-                        "storage_items": {p['key']:p['value'] for p in s['data']['storage']},
-                        "preimages": {p['hash']:p['blob'] for p in s['data']['preimage_blobs']},
-                        "preimage_availability": {},
-                        "deposit_offset": s["data"]["service"]["deposit_offset"],
-                        "creation_slot": s["data"]["service"]["creation_slot"],
-                        "last_accumulation_slot": s["data"]["service"]["last_accumulation_slot"],
-                        "parent_service": s["data"]["service"]["parent_service"],
-                    } for s in test_vector["post_state"]["accounts"]
-                }
-            }
-        )
-
-        #TODO: make serializing preimage_status generic
-        for s in test_vector["post_state"]["accounts"]:
-            preimage_requests = s['data']['preimage_requests']
-            for p in preimage_requests:
-                si_key = bytes.fromhex(p['key']['hash'][2:])
-                si_len = p['key']['length']
-                post_services.services[s["id"]].preimage_availability[(si_key, si_len)] = p["value"]
+        post_services = ServicesState(services={
+            entry["id"]: vector_account(entry["data"])
+            for entry in test_vector["post_state"]["accounts"]
+        })
 
         post_privileged_services = PrivilegedServicesState(
             manager=test_vector["post_state"]["privileges"]["bless"],

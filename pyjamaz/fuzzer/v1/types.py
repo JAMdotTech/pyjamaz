@@ -10,9 +10,9 @@ from jamcodec.types import U8, String, Vec, Array, Bytes, Tuple as JamTuple, H25
 
 from pyjamaz.models.block import Block, Header
 from pyjamaz.models.common import WorkPackage, WorkReport
+from pyjamaz.settings import FUZZER_MAX_MESSAGE_SIZE as MAX_MESSAGE_SIZE
 
 HEADER_LEN = 4
-MAX_MESSAGE_SIZE = 16 * 1024 * 1024
 REQUEST_TIMEOUT = 60.0
 
 

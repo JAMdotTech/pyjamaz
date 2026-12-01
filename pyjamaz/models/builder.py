@@ -7,6 +7,9 @@ from pyjamaz.graypaper_constants import MAXIMUM_AUTHORIZATION_QUEUE_ITEMS, VALID
 from pyjamaz.models.common import ValidatorData
 
 
+BOOTSTRAP_SERVICE_REGISTRY_KEY = b'\x03'
+
+
 @dataclass
 class CreateServiceInstruction(Serializable):
     # Hash of the code of the new service.
@@ -22,6 +25,8 @@ class CreateServiceInstruction(Serializable):
     # The memo to be attached to the transfer.
     memo: bytes = field(metadata={'codec': Array(U8, 128)})
     registration: Optional[bytes] = field(metadata={'codec': Option(Bytes)})
+    deposit_offset: int = field(default=0, metadata={'codec': U64})
+    maybe_id: Optional[int] = field(default=None, metadata={'codec': Option(U32)})
 
 
 @dataclass

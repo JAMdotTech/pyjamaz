@@ -1,14 +1,14 @@
 from dataclasses import dataclass, field
 from functools import cached_property
 
-from bandersnatch_vrfs import ietf_vrf_verify, ietf_vrf_sign
+from bandersnatch_vrfs import thin_vrf_verify, thin_vrf_sign
 from typing import List, Optional, TYPE_CHECKING
 
 from pyjamaz.exceptions import BlockValidationError, BlockValidationErrorCode
 
 from jamcodec.types import H256, U32, Option, Vec, Array, U8, U16, Bool, H512, Bytes, BitArray, Tuple, BoundedVec
 from pyjamaz.graypaper_constants import EPOCH_TIMESLOTS, CORE_COUNT, MAXIMUM_EXTRINSIC_VERDICTS, \
-    MAXIMUM_EXTRINSIC_OFFENDERS
+    MAXIMUM_EXTRINSIC_OFFENDERS, MAXIMUM_EXTRINSIC_PREIMAGES, MAXIMUM_EXTRINSIC_PREIMAGE_BYTES
 from pyjamaz.hashing import blake2b_256_hash
 from pyjamaz.models.common import TicketBody, ValidatorData, Credential, Guarantee
 from pyjamaz.signing import Ed25519Keypair
@@ -228,15 +228,14 @@ class ExtrinsicDisputes(Serializable):
 @dataclass
 class Preimage(Serializable):
     """
-    GP-0.8.0-eq:12.34 (bold_E_P) | Single item in the preimages extrinsic. A preimage is a pair of service indices and
-    data.
+    GP-0.8.1-eq:12.35 (bold_E_P) | A preimage extrinsic item pairs a service index with its requested data.
 
     Attributes
     ----------
     requester: U32
-        GP-0.8.0-eq:12.34 (blackboard_N_S) | A service index.
+        GP-0.8.1-eq:12.35 (blackboard_N_S) | A service index.
     blob: Bytes
-        GP-0.8.0-eq:12.34 (blackboard_B) | Arbitrary length data.
+        GP-0.8.1-eq:12.35,12.38 (blackboard_B) | Raw data counted toward the block's aggregate payload limit.
     """
     requester: int = field(metadata={'codec': U32})
     blob: bytes = field(metadata={'codec': Bytes})
@@ -247,35 +246,58 @@ class Preimage(Serializable):
     def length(self):
         return len(self.blob)
 
-    def sort_key(self):
-        return int(self.requester).to_bytes(4, byteorder="big") + self.blob
+    def sort_key(self) -> tuple[int, bytes]:
+        """GP-0.8.1-eq:12.36 | Order by requester and then by payload."""
+        return self.requester, self.blob
+
+
+def preimages_within_limits(preimages: List[Preimage]) -> bool:
+    """GP-0.8.1-eq:12.35,12.38 | Check the entry count and raw payload bytes."""
+    return (
+        len(preimages) <= MAXIMUM_EXTRINSIC_PREIMAGES
+        and sum(preimage.length() for preimage in preimages) <= MAXIMUM_EXTRINSIC_PREIMAGE_BYTES
+    )
+
+
+class PreimageExtrinsicCodec(BoundedVec):
+    """Encode a preimage sequence with the GP 0.8.1 count and payload limits."""
+
+    def encode(self, value):
+        self._check_count(len(value))
+        entries = [{**entry, 'blob': Bytes.deserialize(entry['blob'])} for entry in value]
+        if sum(len(entry['blob']) for entry in entries) > MAXIMUM_EXTRINSIC_PREIMAGE_BYTES:
+            raise ValueError("preimages extrinsic exceeds its size limits")
+        return super().encode(entries)
 
 
 @dataclass
 class Assurance(Serializable):
     """
-    GP-0.8.0-eq:11.11 (bold_E_A) | Single item in the assurances extrinsic. Assurance by individual validator concerning
+    GP-0.8.1-eq:11.11 (bold_E_A) | Single item in the assurances extrinsic. Assurance by individual validator concerning
     which of the input data of workloads they have correctly received and are storing locally.
 
     Attributes
     ----------
-    anchor: H256
-        GP-0.8.0-eq:11.11 (a) | Anchor to the parent_hash of the block.
     bitfield: BitArray(constant_C)
-        GP-0.8.0-eq:11.11 (f) | A sequence of binary values (bitstring) one per core.
+        GP-0.8.1-eq:11.11 (f) | A sequence of binary values (bitstring) one per core.
     validator_index: U16
-        GP-0.8.0-eq:11.11 (v) | A validator index.
+        GP-0.8.1-eq:11.11 (v) | An index into the prior active validator set.
     signature: H512
-        GP-0.8.0-eq:11.11 (s) | A Ed25519 signature corresponding to the validator index.
+        GP-0.8.1-eq:11.13 (s) | The validator's Ed25519 signature over the parent and bitfield commitment.
     """
-    anchor: bytes = field(metadata={'codec': H256})
     bitfield: List[bool] = field(metadata={'codec': BitArray(CORE_COUNT)})
     validator_index: int = field(metadata={'codec': U16})
     signature: bytes = field(metadata={'codec': H512})
 
-    @property
-    def bitfield_bytes(self) -> bytes:
-        return BitArray(CORE_COUNT).encode(self.bitfield).to_bytes()
+    @staticmethod
+    def signing_payload(parent_hash: bytes, bitfield: List[bool]) -> bytes:
+        """GP-0.8.1-eq:11.13,11.14 | Hash the parent header hash and encoded core bitfield.
+
+        Use the candidate header's parent hash and prepend `jam_available` to the digest.
+        GP-0.8.1-eq:C.21 | Serialize the assurance as the bitfield, index and signature.
+        """
+        bits = BitArray(CORE_COUNT).encode(bitfield).to_bytes()
+        return b"jam_available" + blake2b_256_hash(parent_hash + bits)
 
     @property
     def cores_engaged(self) -> list:
@@ -286,8 +308,8 @@ class Assurance(Serializable):
 class AncestorReference:
     """Trusted hash/slot ancestry without a supplied header's commitments.
 
-    Fuzzer v1's BLOCK_ANCESTRY carries only these references. In particular,
-    it cannot provide the child state-root evidence required by GP-0.8.0-eq:11.38.
+    Fuzzer v1's BLOCK_ANCESTRY carries only these references.
+    GP-0.8.1-eq:11.38 | These references lack the required child state-root evidence.
     This object deliberately has no JAM header encoding.
     """
 
@@ -306,7 +328,7 @@ class Header(Serializable):
     GP-0.8.0-eq:5.1 (bold_H) | The header is a collection of metadata primarily concerned with cryptographic references
     to the blockchain ancestors and the operands and results of the present transition.
 
-    Serialization: GP-0.8.0-eq:C.22,C.23
+    GP-0.8.1-eq:C.23,C.24 | Header serialization.
 
     Attributes
     ----------
@@ -332,14 +354,14 @@ class Header(Serializable):
         GP-0.8.0-eq:5.10 (bold_H_I) |
         Index to identify the block author into the posterior state of the current validator set (kappa)
     entropy_source: Array(U8, 96)
-        GP-0.8.0-eq:6.18 (bold_H_V) |
-        Entropy-yielding VRF signature
+        GP-0.8.1-eq:6.19 (bold_H_V) |
+        Entropy-yielding Thin VRF signature
     offenders_marker: Vec(H256)
         GP-0.8.0-eq:5.11 (bold_H_O) |
         List of Ed25519 keys for offenders
     seal: Array(U8, 96)
-        GP-0.8.0-eq:6.16,6.17 (bold_H_S) |
-        Seal signature
+        GP-0.8.1-eq:6.17,6.18 (bold_H_S) |
+        Thin VRF seal signature
     """
     parent: bytes = field(metadata={'codec': H256})
     parent_state_root: bytes = field(metadata={'codec': H256})
@@ -370,9 +392,9 @@ class Header(Serializable):
 
     def get_unsigned_payload(self) -> bytes:
         """
-        Payload to create seal signature GP-0.8.0-eq:6.16,6.17 E_U(H)
+        GP-0.8.1-eq:6.17,6.18 | Encode the unsigned header for the Thin VRF seal.
 
-        Serialization: GP-0.8.0-eq:C.23
+        GP-0.8.1-eq:C.24 | Unsigned header serialization.
 
         Returns
         -------
@@ -398,7 +420,8 @@ class Header(Serializable):
         return self.timeslot % EPOCH_TIMESLOTS
 
     def verify_ticket_seal(self, bandersnatch_key: bytes, ticket_body: TicketBody, entropy: bytes) -> bytes:
-        return ietf_vrf_verify(
+        """GP-0.8.1-eq:6.17 | Verify the ticket's Thin VRF seal and return its output hash."""
+        return thin_vrf_verify(
             bytes(bandersnatch_key),
             vrf_input_ticket_seal(entropy, ticket_body.attempt),
             self.get_unsigned_payload(),
@@ -406,8 +429,9 @@ class Header(Serializable):
         )
 
     def verify_fallback_seal(self, sealer_key: bytes, entropy: bytes) -> bytes:
+        """GP-0.8.1-eq:6.18 | Verify the fallback Thin VRF seal and return its output hash."""
         try:
-            return ietf_vrf_verify(
+            return thin_vrf_verify(
                 bytes(sealer_key),
                 vrf_input_fallback_seal(entropy),
                 self.get_unsigned_payload(),
@@ -418,7 +442,7 @@ class Header(Serializable):
 
     def generate_ticket_seal(self, bandersnatch_priv_key: bytes, entropy: bytes, ticket_attempt: int) -> bytes:
         """
-        GP-0.8.0-eq:6.16 (bold_H_S) | Generate block seal using tickets
+        GP-0.8.1-eq:6.17 (bold_H_S) | Generate a Thin VRF block seal using a ticket.
 
         Parameters
         ----------
@@ -430,7 +454,7 @@ class Header(Serializable):
         -------
         bytes
         """
-        return ietf_vrf_sign(
+        return thin_vrf_sign(
             bandersnatch_priv_key,
             vrf_input_ticket_seal(entropy, ticket_attempt),
             self.get_unsigned_payload()
@@ -438,7 +462,7 @@ class Header(Serializable):
 
     def generate_fallback_seal(self, bandersnatch_priv_key: bytes, entropy: bytes) -> bytes:
         """
-        GP-0.8.0-eq:6.17 (bold_H_S) | Generate block seal using fallback method
+        GP-0.8.1-eq:6.18 (bold_H_S) | Generate a Thin VRF block seal using the fallback key.
 
         Parameters
         ----------
@@ -449,7 +473,7 @@ class Header(Serializable):
         -------
         bytes
         """
-        return ietf_vrf_sign(
+        return thin_vrf_sign(
             bandersnatch_priv_key,
             vrf_input_fallback_seal(entropy),
             self.get_unsigned_payload()
@@ -540,24 +564,24 @@ class Header(Serializable):
 @dataclass
 class Extrinsic(Serializable):
     """
-    GP-0.8.0-eq:4.3 (bold_E) | Extrinsic data is input data external to the system.
+    GP-0.8.1-eq:4.3 (bold_E) | Extrinsic data is input data external to the system.
     Extrinsic data is split into several discrete portions.
 
-    Serialization: GP-0.8.0-eq:C.16
+    GP-0.8.1-eq:C.17 | Block extrinsic serialization.
 
     Attributes
     ----------
     tickets: Vec(TicketEnvelope)
-        GP-0.8.0-eq:6.30 (bold_E_T) |
+        GP-0.8.1-eq:6.31 (bold_E_T) |
         Manages selection of validators for permissioning of block authoring
-    preimages: Vec(Preimage)
-        GP-0.8.0-eq:12.34 (bold_E_P) |
-        Static data presently being requested to be available for workloads to be able to fetch on demand
+    preimages: BoundedVec(Preimage)
+        GP-0.8.1-eq:12.35,12.38 (bold_E_P) |
+        Requested static data, bounded by the number of entries and their total payload size.
     guarantees: Vec(Guarantee)
-        GP-0.8.0-eq:11.25 (bold_E_G) |
+        GP-0.8.1-eq:11.24,11.25 (bold_E_G) |
         Reports of newly completed workloads whose accuracy is guaranteed by specific validators
     assurances: Vec(Assurance)
-        GP-0.8.0-eq:11.11 (bold_E_A) |
+        GP-0.8.1-eq:11.11 (bold_E_A) |
         Assurances by each validator concerning which of the input data of workloads they have correctly received and
         are storing locally
     disputes: ExtrinsicDisputes
@@ -565,14 +589,23 @@ class Extrinsic(Serializable):
         Votes by validators on disputes
     """
     tickets: List[TicketEnvelope] = field(metadata={'codec': Vec(TicketEnvelope.to_codec_def())})
-    preimages: List[Preimage] = field(metadata={'codec': Vec(Preimage.to_codec_def())})
+    preimages: List[Preimage] = field(metadata={
+        'codec': PreimageExtrinsicCodec(Preimage.to_codec_def(), MAXIMUM_EXTRINSIC_PREIMAGES),
+    })
     guarantees: List[Guarantee] = field(metadata={'codec': Vec(Guarantee.to_codec_def())})
     assurances: List[Assurance] = field(metadata={'codec': Vec(Assurance.to_codec_def())})
     disputes: ExtrinsicDisputes = field(metadata={'codec': ExtrinsicDisputes.to_codec_def()})
 
+    def __post_init__(self):
+        if not preimages_within_limits(self.preimages):
+            raise ValueError("preimages extrinsic exceeds its size limits")
+
     def generate_extrinsic_hash(self) -> bytes:
         """
-        GP-0.8.0-eq:5.4,5.5,5.6,5.7
+        GP-0.8.1-eq:5.4,5.5,5.6,5.7 | Hash the five extrinsic components in wire order.
+
+        Guarantees commit to work-report hashes and fixed-width credential indices.
+        GP-0.8.1-eq:C.21 | Assurances are serialized as the bitfield, index and signature.
 
         Returns
         -------

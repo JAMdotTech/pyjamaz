@@ -10,11 +10,11 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TypeVar, Optional, List, Callable
 
-from bandersnatch_vrfs import ietf_vrf_sign
+from bandersnatch_vrfs import thin_vrf_sign
 
 from jamcodec.base import JamBytes
 from jamcodec.mixins import Serializable
-from jamcodec.types import Vec, BitArray
+from jamcodec.types import Vec
 from pyjamaz import settings
 
 from pyjamaz.constants import MESSAGE_TYPES
@@ -838,7 +838,7 @@ class PyjamazApp:
 
     def generate_block_seal(self, header: Header, safrole_state: SafroleState, entropy_state: EntropyState) -> bytes:
         """
-        GP-0.8.0-eq:6.16,6.17 (bold_H_s) | Generate block seal
+        GP-0.8.1-eq:6.17,6.18 (bold_H_s) | Generate the ticket or fallback Thin VRF seal.
 
         Parameters
         ----------
@@ -874,7 +874,7 @@ class PyjamazApp:
 
     def generate_entropy_source(self, timeslot: int, safrole_state: SafroleState, entropy_state: EntropyState) -> bytes:
         """
-        GP-0.8.0-eq:6.18 (bold_H_v) | Generate entropy source
+        GP-0.8.1-eq:6.19,6.20 (bold_H_v) | Sign the seal's VRF output to generate entropy.
 
         Parameters
         ----------
@@ -890,7 +890,7 @@ class PyjamazApp:
             self.get_block_seal_vrf_input(timeslot, safrole_state, entropy_state)
         )
         DEBUG and logging.debug(f"Entropy source generated with: bs_pub={self.config.keys.bandersnatch.public_key.hex()} seal_vrf={self.block_context.seal_vrf_output.hex()} ")
-        return ietf_vrf_sign(
+        return thin_vrf_sign(
             self.config.keys.bandersnatch.private_key,
             b"jam_entropy" + self.block_context.seal_vrf_output,
             b""
@@ -975,7 +975,7 @@ class PyjamazApp:
             ),
             disputes=ExtrinsicDisputes(verdicts=[], culprits=[], faults=[]),
             preimages=self.block_extrinsic.collect_preimages(self.working_state.services),
-            assurances=self.block_extrinsic.collect_assurances(),
+            assurances=self.block_extrinsic.collect_assurances(parent_header_hash),
             guarantees=self.block_extrinsic.collect_guarantees(),
         )
 
@@ -1128,67 +1128,37 @@ class PyjamazApp:
             signature=signature
         )
 
-    def create_assurance(self, cores: List[int]) -> Assurance:
-        bitfield = [False] * CORE_COUNT
-        anchor = self.retrieve_block_hash(self.working_state.timeslot.number) # TODO keep current block hash in block_context?
+    async def process_assurances(self) -> None:
+        """GP-0.8.1-eq:11.11-11.15 | Queue one assurance per signing validator for the working-state parent.
 
-        for core in cores:
-            bitfield[core] = True
+        Each signature binds the parent hash and the combined core bitfield.
+        The local producer currently treats every active assignment as available.
 
-        bitfield_bytes = BitArray(CORE_COUNT).encode(bitfield).to_bytes()
-
-        sign_payload = b"jam_available" + blake2b_256_hash(anchor + bitfield_bytes)
-
-        signature = self.config.keys.ed25519.sign(sign_payload)
-
-        return Assurance(
-            anchor=anchor,
-            bitfield=bitfield,
-            signature=signature,
-            validator_index=self.get_validator_index()
-        )
-
-    def create_assurance_for_validator_index(self, cores: List[int], validator_index: int) -> Assurance:
+        In solo mode, additional signatures use the deterministic development
+        keys that match the corresponding validator's Ed25519 public key.
         """
-        TODO temp function for SOLO_MODE
-        """
-        bitfield = [False] * CORE_COUNT
-        anchor = self.retrieve_block_hash(self.working_state.timeslot.number)  # TODO keep current block hash in block_context?
+        bitfield = [assignment is not None for assignment in self.working_state.assurances.assurances]
+        if not any(bitfield):
+            return
 
-        for core in cores:
-            bitfield[core] = True
+        parent_hash = self.retrieve_block_hash(self.working_state.timeslot.number)
+        if parent_hash is None:
+            return
 
-        bitfield_bytes = BitArray(CORE_COUNT).encode(bitfield).to_bytes()
+        # GP-0.8.1-eq:11.12,11.13: one signed bitfield per validator and parent.
+        payload = Assurance.signing_payload(parent_hash, bitfield)
+        own_index = self.get_validator_index()
+        if own_index is not None:
+            signature = self.config.keys.ed25519.sign(payload)
+            self.block_extrinsic.add_assurance(parent_hash, Assurance(bitfield, own_index, signature))
 
-        sign_payload = b"jam_available" + blake2b_256_hash(anchor + bitfield_bytes)
-
-        validator_keys = Keys.from_seed(validator_index.to_bytes(4, 'little') * 8)
-        signature = validator_keys.ed25519.sign(sign_payload)
-
-        return Assurance(
-            anchor=anchor,
-            bitfield=bitfield,
-            signature=signature,
-            validator_index=validator_index
-        )
-
-
-    async def process_assurances(self):
-        """
-        Check for active assignments and create assurances
-        TODO finish naive implementation
-        """
-        for core_index, assignment in enumerate(self.working_state.assurances.assurances):
-            if assignment is not None:
-                # create assurance extrinsic
-                assurance = self.create_assurance([core_index])
-                self.block_extrinsic.add_assurance(assurance)
-
-                # TODO temp SOLO mode
-                if SOLO_MODE:
-                    for val_idx in [i for i in range(6) if i != self.get_validator_index()]:
-                        assurance = self.create_assurance_for_validator_index([core_index], val_idx)
-                        self.block_extrinsic.add_assurance(assurance)
+        if SOLO_MODE:
+            for index, validator in enumerate(self.working_state.validator_pool.validators):
+                if index == own_index:
+                    continue
+                key = Keys.from_seed(index.to_bytes(4, "little") * 8).ed25519
+                if key.public_key == validator.ed25519:
+                    self.block_extrinsic.add_assurance(parent_hash, Assurance(bitfield, index, key.sign(payload)))
 
     def get_best_header_hash(self):
         return self.working_state.recent_history.recent_blocks[-1].header_hash

@@ -3,32 +3,32 @@
     "genesis_validators": [
         {
             "peer_id": "eecgwpgwq3noky4ijm4jmvjtmuzv44qvigciusxakq5epnrfj2utb",
-            "bandersnatch": "ff71c6c03ff88adb5ed52c9681de1629a54e702fc14729f6b50d2f0a76f185b3",
+            "bandersnatch": "4fc1cc2146c5463a023a66d1fc72829025ef654f1e1dd5c917c40346c2b3aa06",
             "net_addr": "192.168.1.100:9000"
         },
         {
             "peer_id": "en5ejs5b2tybkfh4ym5vpfh7nynby73xhtfzmazumtvcijpcsz6ma",
-            "bandersnatch": "dee6d555b82024f1ccf8a1e37e60fa60fd40b1958c4bb3006af78647950e1b91",
+            "bandersnatch": "4d5c855aebc996a88e818acd27d995f8e04c5dc49652c349f3f3204b39f1984a",
             "net_addr": "192.168.1.101:9000"
         },
         {
             "peer_id": "ekwmt37xecoq6a7otkm4ux5gfmm4uwbat4bg5m223shckhaaxdpqa",
-            "bandersnatch": "9326edb21e5541717fde24ec085000b28709847b8aab1ac51f84e94b37ca1b66",
+            "bandersnatch": "60a294af38653b7f0073767a0b9d10d8bf0efa6804782a9ecd17a9f5fd323b5b",
             "net_addr": "192.168.1.102:9000"
         },
         {
             "peer_id": "etxckkczii4mvm22ox4m3horvx2bwlzerjxbd3n6c36qehdms2idb",
-            "bandersnatch": "0746846d17469fb2f95ef365efcab9f4e22fa1feb53111c995376be8019981cc",
+            "bandersnatch": "1e50be41fa601015847ae50ef0946ba5217027653d0ffd7a879c45ca21bab357",
             "net_addr": "192.168.1.103:9000"
         },
         {
             "peer_id": "eled3vb5nse3n7cii6ybvtms5s2bdwvlkivc7cnwa33oatby4txka",
-            "bandersnatch": "151e5c8fe2b9d8a606966a79edd2f9e5db47e83947ce368ccba53bf6ba20a40b",
+            "bandersnatch": "b9b83ef77c1fda8f4b2909e531e6842bf26d4e6f69ed1405fc8d12d1350e6265",
             "net_addr": "192.168.1.104:9000"
         },
         {
             "peer_id": "elfaiiixcuzmzroa34lajwp52cdsucikaxdviaoeuvnygdi3imtba",
-            "bandersnatch": "2105650944fcd101621fd5bb3124c9fd191d114b7ad936c1d79d734f9f21392e",
+            "bandersnatch": "7ef0acbb01d1ad5da7a1b576aef6ea9a91b979612ff339970c69fe0004d68e05",
             "net_addr": "192.168.1.105:9000"
         }
     ]

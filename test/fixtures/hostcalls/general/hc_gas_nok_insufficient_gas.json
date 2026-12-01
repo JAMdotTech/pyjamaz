@@ -1,5 +1,5 @@
 {
-  "description": "Test hc_gas with insufficient gas (less than 10), returns negative gas",
+  "description": "Insufficient gas drains the gas counter without changing registers.",
   "hostcall": "hc_gas",
   "gas": 5,
   "initial-registers": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -8,5 +8,5 @@
   "expected-regs": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   "expected-memory": [],
   "expected-exit-reason": "out_of_gas",
-  "expected-gas": -43
+  "expected-gas": 0
 }

@@ -7,7 +7,9 @@ from pyjamaz.models.state import AccumulationQueueWorkPackage
 
 def work_report_dependencies(work_report: WorkReport) -> AccumulationQueueWorkPackage:
     """
-    GP-0.8.0-eq:12.6 (D) | Create a dependency graph of work report dependencies
+    GP-0.8.1-eq:12.6 (D) | Collect a work report's dependencies for the accumulation queue.
+
+    Take the union of prerequisite hashes and segment-root lookup keys.
 
     Parameters
     ----------
@@ -19,7 +21,7 @@ def work_report_dependencies(work_report: WorkReport) -> AccumulationQueueWorkPa
     """
     return AccumulationQueueWorkPackage(
         report=work_report,
-        dependencies=sorted(work_report.context.prerequisites + list(work_report.segment_root_lookup.keys()))
+        dependencies=sorted(set(work_report.context.prerequisites) | work_report.segment_root_lookup.keys())
     )
 
 

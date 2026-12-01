@@ -26,10 +26,11 @@ def _cached_ring_context(
 
 
 def jam_ring_context(ring_data: bytes, public_keys: list[bytes]) -> RingContext:
-    """GP-0.8.0-app:G, Bandersnatch spec 4.1: preserve the profile domain.
+    """GP-0.8.1-section:G | Preserve the profile's draft-35 proof domain.
 
-    The native library pads to the profile capacity for dynamic validator sets;
-    only the supplied public keys are signing members.
+    The native library pads to the profile capacity for dynamic validator sets.
+    An invalid validator key occupies its original position as padding and only
+    valid supplied public keys can be used to sign.
     """
     keys = tuple(bytes(key) for key in public_keys)
     if not valid_validator_count(len(keys)) or any(len(key) != 32 for key in keys):
@@ -85,15 +86,16 @@ class BandersnatchKeypair(Serializable, Keypair):
     @classmethod
     def from_seed(cls: Type[T], seed: bytes) -> T:
         """
-        Creates a Keypair from seed bytes.
+        Derive a Bandersnatch keypair from a 32-byte draft-35 seed.
 
         Parameters
         ----------
-        seed
+        seed: bytes
+            Exactly 32 bytes of seed material.
 
         Returns
         -------
-        Ed25519Keypair
+        BandersnatchKeypair
         """
         private_key = bandersnatch_vrfs.secret_from_seed(seed)
         public_key = bandersnatch_vrfs.public_from_secret(private_key)
@@ -104,13 +106,20 @@ class BandersnatchKeypair(Serializable, Keypair):
         return cls(private_key=bytes(32), public_key=public_key)
 
     def vrf_output(self, vrf_input: bytes) -> bytes:
+        """Compute the 32-byte draft-35 VRF output hash for the input."""
         return bandersnatch_vrfs.vrf_output(self.private_key, vrf_input)
 
-    def ietf_vrf_sign(self, vrf_input: bytes, aux_data: bytes) -> bytes:
-        return bandersnatch_vrfs.ietf_vrf_sign(self.private_key, vrf_input, aux_data)
+    def thin_vrf_sign(self, vrf_input: bytes, aux_data: bytes) -> bytes:
+        """Return the 96-byte draft-35 Thin VRF signature over the input and auxiliary data."""
+        return bandersnatch_vrfs.thin_vrf_sign(self.private_key, vrf_input, aux_data)
 
-    def ietf_vrf_verify(self, vrf_input: bytes, aux_data: bytes, signature: bytes) -> bytes:
-        return bandersnatch_vrfs.ietf_vrf_verify(
+    def thin_vrf_verify(self, vrf_input: bytes, aux_data: bytes, signature: bytes) -> bytes:
+        """Verify a Thin VRF signature and return its 32-byte VRF output hash.
+
+        Raises `ValueError` if the signature or public key is malformed or the
+        signature fails verification for the given input and auxiliary data.
+        """
+        return bandersnatch_vrfs.thin_vrf_verify(
             bytes(self.public_key),
             vrf_input,
             aux_data,
