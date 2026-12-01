@@ -1352,7 +1352,7 @@ def invoke_native(
 
             r_a = min(12, code[pc + 1] % 16)
             r_b = min(12, code[pc + 1] // 16)
-            r_d = min(12, code[pc + 2])
+            r_d = min(12, code[pc + 2] & 15)
 
             w_a = reg[r_a]
             w_b = reg[r_b]
@@ -2170,6 +2170,7 @@ class PVMInterpreter:
         if not self.code_valid or int(pc) not in self.inst_pos:
             self.status = ExitReason.panic.value
             self.exit_value = None
+            self.gas_paid = False
             return
 
         # Note: re-link memory to pick up any sections added via map_section() after init
@@ -2274,6 +2275,9 @@ class PVMInterpreter:
         elif error_code != ERROR_NONE:
             # Other errors cause panic
             self.status = ExitReason.panic.value
+
+        if self.status in (ExitReason.halt.value, ExitReason.panic.value):
+            self.gas_paid = False
 
         # Update heap end pointer if it was modified by sbrk
         if len(self.mem_section_ends) > 1:

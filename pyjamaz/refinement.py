@@ -10,7 +10,7 @@ from pyjamaz.models.state import ServicesState
 
 
 class Refinement:
-    """Bind the historical state and data availability assumed by GP section 14.
+    """GP-0.8.1-section:14 | Bind the historical state and data availability.
 
     Each execution owns its inputs and resulting bundle/exports. The runtime
     acquires and persists data; this class never reads or writes node storage.
@@ -24,7 +24,13 @@ class Refinement:
 
     def compute_work_report(self, package: WorkPackage, core_index: int,
                             mappings: dict[bytes, bytes], erasure_shards: int) -> WorkReport:
-        # GP-0.8.0-eq:14.13: Xi(p,c,l,v) -> WorkReport or bottom (ProcessWorkpackageError).
+        """GP-0.8.1-eq:14.14 (Ξ) | Compute the work report for (p, c, l, v).
+
+        The arguments specify the package, nominated core, segment-root
+        dictionary and number of assurers. A package that cannot produce a
+        report raises `ProcessWorkpackageError`. A failed work item contributes
+        its error digest and exactly its declared export count of zero segments.
+        """
         self.bundle = b''
         self.exported_segments = []
         validate_work_package(package)
@@ -41,7 +47,7 @@ class Refinement:
         if mappings.keys() != expected_mappings:
             raise ProcessWorkpackageError("segment-root dictionary has unexpected keys")
 
-        # GP-0.8.0-eq:14.15-14.16: obtain verified X, S_l and J_l before invoking PVM code.
+        # GP-0.8.1-eq:14.16-14.17: obtain verified X, S_l and J_l before invoking PVM code.
         bundle = self.data.assemble_bundle(package, mappings)
         extrinsics = [self.data.extrinsic_data(item) for item in package.items]
         imports = [self.data.import_segments(mappings, item) for item in package.items]
@@ -63,13 +69,14 @@ class Refinement:
                 authorizer_output=trace, work_items_import_segments=imports,
                 export_segment_offset=export_offset, services_state=self.services, extrinsics=extrinsics,
             )
-            # GP-0.8.0-eq:14.13, I(p,j): failure precedence and exactly m_e zero exports.
+            # GP 0.8.1 (14.14): keep a Refine error before checking the outputs.
             result = output.work_exec_result
             item_exports = output.export_segments
-            if output_size + len(result.ok or b'') > MAXIMUM_SIZE_ENCODED_WORK_REPORT:
-                result = WorkExecResult(digest_oversize=True)
-            elif len(item_exports) != item.export_count:
-                result = WorkExecResult(bad_exports=True)
+            if result.ok is not None:
+                if output_size + len(result.ok) > MAXIMUM_SIZE_ENCODED_WORK_REPORT:
+                    result = WorkExecResult(digest_oversize=True)
+                elif len(item_exports) != item.export_count:
+                    result = WorkExecResult(bad_exports=True)
             if result.ok is None:
                 item_exports = [bytes(EC_SEGMENT_SIZE)] * item.export_count
             else:
@@ -78,7 +85,7 @@ class Refinement:
             exports.extend(item_exports)
             export_offset += item.export_count
 
-        # GP-0.8.0-eq:14.17: s = A(H(p), B(p,l), concat(exports), v).
+        # GP-0.8.1-eq:14.18: s = A(H(p), B(p,l), concat(exports), v).
         spec = availability_spec(package.hash(), bundle, exports, erasure_shards)
         report = WorkReport(
             package_spec=spec, context=package.context, core_index=core_index,

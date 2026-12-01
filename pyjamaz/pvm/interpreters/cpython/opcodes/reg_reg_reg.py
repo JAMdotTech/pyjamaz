@@ -5,7 +5,7 @@ from ..defs import u64, pvm_X, u32, pvm_Z, pvm_Z_inv, pvm_rtz_div, MASK32, pvm_s
 def _fetch_reg_reg_reg(vm):
     r_a = min(12, vm.mv_code[vm.pc + 1] % 16)
     r_b = min(12, vm.mv_code[vm.pc + 1] // 16)
-    r_d = min(12, vm.mv_code[vm.pc + 2])
+    r_d = min(12, vm.mv_code[vm.pc + 2] & 15)
     a = vm.reg[r_a]
     b = vm.reg[r_b]
     return r_a, r_b, r_d, a, b

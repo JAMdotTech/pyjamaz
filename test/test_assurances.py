@@ -36,6 +36,30 @@ def get_test_vector_files(file_filter: Optional[str] = None):
 
 class TestAssurances(unittest.TestCase):
 
+    def test_signature_binds_parent_without_serializing_it(self):
+        from pyjamaz.graypaper_constants import CORE_COUNT
+        from pyjamaz.runtime.extrinsics import BlockExtrinsicCollector
+        from pyjamaz.signing import Ed25519Keypair
+
+        parent = bytes(32)
+        other_parent = b"\x01" * 32
+        signer = Ed25519Keypair.from_seed(bytes(32))
+        validator = ValidatorData(bytes(32), signer.public_key, bytes(144), bytes(128))
+        bitfield = [True] * CORE_COUNT
+        signature = signer.sign(Assurance.signing_payload(parent, bitfield))
+        assurance = Assurance(bitfield, 1, signature)
+        self.assertEqual(len(assurance.to_jam_bytes().to_bytes()), (CORE_COUNT + 7) // 8 + 2 + 64)
+        self.assertTrue(Assurances.has_valid_signature(assurance, validator, parent))
+        self.assertFalse(Assurances.has_valid_signature(assurance, validator, other_parent))
+
+        collector = BlockExtrinsicCollector(bytes())
+        collector.add_assurance(other_parent, Assurance(bitfield, 2, signature))
+        collector.add_assurance(parent, assurance)
+        collector.add_assurance(parent, Assurance(bitfield, 0, signature))
+        collector.add_assurance(parent, assurance)
+        self.assertEqual([a.validator_index for a in collector.collect_assurances(parent)], [0, 1])
+        self.assertEqual(collector.collect_assurances(parent), [])
+
     @classmethod
     def setUpClass(cls):
         cls.storage_engine = InMemoryStorageEngine()

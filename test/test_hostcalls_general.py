@@ -94,7 +94,10 @@ def create_mock_service_account(
         deposit_offset=0,
         creation_slot=0,
         last_accumulation_slot=0,
-        parent_service=0
+        parent_service=0,
+        supervisor=2**32 - 1,
+        supervisor_creation_slot=0,
+        supervisor_balance=0,
 ):
     service_account = Mock(spec=ServiceAccount)
     service_account.code_hash = code_hash or b'\x00' * 32
@@ -110,10 +113,14 @@ def create_mock_service_account(
     service_account.creation_slot = creation_slot
     service_account.last_accumulation_slot = last_accumulation_slot
     service_account.parent_service = parent_service
+    service_account.supervisor = supervisor
+    service_account.supervisor_creation_slot = supervisor_creation_slot
+    service_account.supervisor_balance = supervisor_balance
 
     service_account.update_footprint_add_storage_item = Mock()
     service_account.update_footprint_remove_storage_item = Mock()
     service_account.update_footprint_update_storage_item = Mock()
+    service_account.can_cover_footprint = lambda: ServiceAccount.can_cover_footprint(service_account)
 
     return service_account
 
@@ -229,7 +236,10 @@ class TestHCGeneral(unittest.TestCase):
             deposit_offset=service_config.get("deposit_offset", 0),
             creation_slot=service_config.get("creation_slot", 0),
             last_accumulation_slot=service_config.get("last_accumulation_slot", 0),
-            parent_service=service_config.get("parent_service", 0)
+            parent_service=service_config.get("parent_service", 0),
+            supervisor=service_config.get("supervisor", 2**32 - 1),
+            supervisor_creation_slot=service_config.get("supervisor_creation_slot", 0),
+            supervisor_balance=service_config.get("supervisor_balance", 0),
         )
 
         other_services = {}
@@ -245,7 +255,10 @@ class TestHCGeneral(unittest.TestCase):
                 deposit_offset=other_config.get("deposit_offset", 0),
                 creation_slot=other_config.get("creation_slot", 0),
                 last_accumulation_slot=other_config.get("last_accumulation_slot", 0),
-                parent_service=other_config.get("parent_service", 0)
+                parent_service=other_config.get("parent_service", 0),
+                supervisor=other_config.get("supervisor", 2**32 - 1),
+                supervisor_creation_slot=other_config.get("supervisor_creation_slot", 0),
+                supervisor_balance=other_config.get("supervisor_balance", 0),
             )
 
         all_services = {service_id: service}

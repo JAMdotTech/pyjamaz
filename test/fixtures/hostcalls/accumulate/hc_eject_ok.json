@@ -1,6 +1,6 @@
 {
   "hostcall": "hc_eject",
-  "description": "Tests successful ejection of a zombie service",
+  "description": "The effective supervisor can eject an empty service.",
   "initial-registers": [
     0,
     0,
@@ -42,12 +42,10 @@
       "99": {
         "code_hash": "2a00000000000000000000000000000000000000000000000000000000000000",
         "balance": 50000,
-        "footprint_storage_items": 2,
-        "footprint_storage_bytes": 200
+        "footprint_storage_items": 0,
+        "footprint_storage_bytes": 0,
+        "supervisor": 42
       }
-    },
-    "preimage_availability": {
-      "99:abababababababababababababababababababababababababababababababab:119": [0, 100]
     }
   },
   "expected-regs": [

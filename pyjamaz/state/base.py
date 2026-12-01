@@ -14,6 +14,7 @@ if typing.TYPE_CHECKING:
     from pyjamaz.models.context import AppContext, BlockContext
 
 T = TypeVar('T')
+PREIMAGE_LENGTH_BOUND = 2**32 - 2
 
 
 def state_key_constructor_service_account(service_account_id: int) -> bytes:
@@ -109,17 +110,27 @@ def state_key_constructor_preimage_availability(
         service_account_id: int, preimage_hash: bytes, preimage_length: int
 ) -> bytes:
     """
-    GP-0.8.0-eq:D.2 | State key constructor for a preimage availability
+    GP-0.8.1-eq:D.2 | Construct a preimage availability key for a service.
 
     Parameters
     ----------
     service_account_id: int
     preimage_hash: bytes
     preimage_length: int
+        Payload length from zero up to but excluding 2**32 - 2. Higher values
+        are reserved by the service storage key layout.
+
     Returns
     -------
     bytes
+
+    Raises
+    ------
+    ValueError
+        The length is outside the preimage-request range.
     """
+    if not 0 <= preimage_length < PREIMAGE_LENGTH_BOUND:
+        raise ValueError('Invalid preimage request length')
     return state_key_constructor_service_account_value(
         service_account_id=service_account_id,
         value=int(preimage_length).to_bytes(4, byteorder="little") + preimage_hash

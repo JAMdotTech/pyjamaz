@@ -1,8 +1,7 @@
-from copy import deepcopy
 from typing import List, Optional
 
 from jamcodec.types import U64, U32, VarInt64, U8, U16, Vec, Bytes
-from pyjamaz import graypaper_constants as gp_const, settings
+from pyjamaz import graypaper_constants as gp_const
 from pyjamaz.exceptions import StateKeyNoResult
 from pyjamaz.models.common import WorkPackage, WorkItem, AccumulationInput
 from pyjamaz.models.state import ServiceAccount, ServicesState
@@ -15,41 +14,33 @@ from pyjamaz.hostcalls import hostcall
 from pyjamaz.hostcalls.gas import GAS_QUERY_COST, gas_cost_by_size, fetch_cost
 
 
-U32_MAX = 2 ** 32
 U64_MAX = 2 ** 64
 
 
-def hc_grow_heap(registers, memory, invocation_output, logger):
-    """
-    GP-0.8.0-section:B.5 (Ω_R) | General host function: grow_heap
+def hc_grow_heap(
+        registers: List[int],
+        memory: PVMMemory,
+        invocation_output: InvocationMutationOutput,
+        logger: PVMLogger | None,
+) -> None:
+    """GP-0.8.1-section:B.5.1 (Ω_R) | Grow the writable heap in pages.
 
-    Grow the writable heap in pages
-    Returns the end page index in register 7
+    Register 7 supplies the requested end page and receives the effective end
+    page. Requests at or below the current end or beyond the heap limit query
+    the current end and pay only the base charge. Out of gas consumes the
+    remaining gas without growing the heap (B.14–B.15).
     """
     a = int(memory.heap_base) // PVM_PAGE_SIZE  # heap page index (inclusive)
-    stack_base = int(memory.stack_base)
-    if settings.GP_VERSION == "0.8.0" and settings.GP080_GROW_HEAP_STACK_COMPAT:
-        # GP #538 reserves whole zones for the stack, while its mapped pages
-        # retain their original placement within that reservation.
-        stack_base = stack_base // PVM_INIT_ZONE_SIZE * PVM_INIT_ZONE_SIZE
+    # Reserve whole zones for the stack while keeping its mapped pages in place.
+    stack_base = int(memory.stack_base) // PVM_INIT_ZONE_SIZE * PVM_INIT_ZONE_SIZE
     b = (stack_base - PVM_INIT_ZONE_SIZE) // PVM_PAGE_SIZE  # Exclusive heap end, before the guard zone.
     h = a + sum(a <= page < b for page in memory.pages_w)  # current heap end
     requested_size = int(registers[7])
     gas = int(invocation_output.gas_limit)
     query = requested_size <= h or requested_size > b
     end = h if query else requested_size
-    compatibility = settings.GP_VERSION == "0.8.0" and settings.GP080_GROW_HEAP_OOG_COMPAT
-
-    if compatibility:
-        # The final vectors adopt GP #533: price the effective end page,
-        # including base-only queries, and exhaust the gas on any OOG.
-        cost = 275 + (end - h) * 121
-        invocation_output.gas_limit = max(0, gas - cost)
-    else:
-        # Printed B.15 preserves the table's explicit gas result, while
-        # B.16 independently guards mutations using the nominal cost.
-        cost = 275 + (requested_size - h) * 121
-        invocation_output.gas_limit = gas - 275 if query else (gas if gas < cost else gas - cost)
+    cost = 275 + (end - h) * 121
+    invocation_output.gas_limit = max(0, gas - cost)
 
     if gas < cost:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.out_of_gas)
@@ -69,9 +60,8 @@ def hc_gas(
         invocation_output: InvocationMutationOutput,
         logger: PVMLogger):
     """
-    GP-0.8.0-section:B.5 (Ω_G) | General host function: gas.
+    GP-0.8.1-section:B.5.1 (Ω_G) | Query remaining gas after charging for this call.
 
-    Query the gas left.
     Returns the remaining gas in register 7.
 
     Parameters
@@ -100,13 +90,11 @@ def hc_lookup(
         invocation_output: InvocationMutationOutput,
         logger: PVMLogger):
     """
-    GP-0.8.0-section:B.5 (Ω_L) | General host function: lookup.
+    GP-0.8.1-section:B.5.3 (Ω_L) | Copy a slice of a service preimage to guest memory.
 
-    Make a lookup into the service's preimage store.
-    hash: The hash of the preimage to look up.
-    Returns the preimage or None if the preimage was not available.
-    --------------------------
-    Puts a Service Preimage blob into PVM memory
+    Register 8 points to the 32-byte preimage hash. Registers 9–11 specify
+    the destination, offset, and requested length. Register 7 receives the
+    full size of the preimage or ``NONE`` when it is unavailable.
 
     Parameters
     ----------
@@ -128,7 +116,7 @@ def hc_lookup(
         service_account_id = service_id
         service_account = service
     else:
-        service_account_id = reg7 % U32_MAX
+        service_account_id = int(reg7)
         try:
             service_account = services.retrieve_service_account(service_account_id)  # GP: bold_a
         except StateKeyNoResult:
@@ -162,7 +150,8 @@ def hc_lookup(
     else:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
         invocation_output.registers[7] = len(preimage_bytes)
-        invocation_output.memory.write_bytes(o, preimage_bytes[f:f + l])
+        if l:
+            invocation_output.memory.write_bytes(o, preimage_bytes[f:f + l])
         logger and logger.hc_log("LOOKUP OK",
                            f"s={service_account_id} h={preimage_hash} len(v)={len(preimage_bytes)} write_bytes({o},{o + l})")
 
@@ -176,9 +165,11 @@ def hc_read(
         invocation_output: InvocationMutationOutput,
         logger: PVMLogger):
     """
-    GP-0.8.0-section:B.5 (Ω_R) | General host function: read.
+    GP-0.8.1-section:B.5.3 (Ω_R) | Copy a slice of a service storage item.
 
-    Puts a Service StorageItem blob into PVM memory
+    Registers 8–9 point to the storage key. Registers 10–12 specify the
+    destination, offset, and requested length. Register 7 receives the full
+    size of the stored value or ``NONE`` when it is unavailable.
 
     Parameters
     ----------
@@ -199,7 +190,7 @@ def hc_read(
     if reg7 == U64_MAX - 1:
         target_service_id = service_id
     else:
-        target_service_id = reg7 % U32_MAX
+        target_service_id = int(reg7)
 
     # gp: bold_a
     # TODO not really necessary because retrieve_storage_item will raise StateKeyNoResult anyway, but here for GP ref
@@ -220,7 +211,7 @@ def hc_read(
     storage_item_mem_error = False
 
     try:
-        storage_key = memory.read_bytes(k_o, k_z)
+        storage_key = memory.read_bytes(k_o, k_z) if k_z else b''
         if service_account is not None:
             storage_item = services.retrieve_storage_item(service_account_id=target_service_id, storage_item_hash=storage_key)
         else:
@@ -245,12 +236,13 @@ def hc_read(
     else:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
         invocation_output.registers[7] = len(storage_item)
-        invocation_output.memory.write_bytes(o, storage_item[f:f + l])
+        if l:
+            invocation_output.memory.write_bytes(o, storage_item[f:f + l])
         logger and logger.hc_log("READ OK",
                            f"s={target_service_id} k={storage_key.hex()} len={len(storage_item)} write_bytes({o}, {o + l})")
 
 
-@hostcall(gas_cost_by_size(2442, (3358, 8), (216, 10)))
+@hostcall(gas_cost_by_size(2442, (3358, 9), (216, 11)))
 def hc_write(
         registers: List[int],
         memory: PVMMemory,
@@ -258,107 +250,88 @@ def hc_write(
         service_id: int,
         services: ServicesState,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
-    """
-    GP-0.8.0-section:B.5 (Ω_W) | General host function: write.
+        logger: PVMLogger | None,
+        *,
+        modified_accounts: set[int] | None = None,
+) -> None:
+    """GP-0.8.1-section:B.5.3 (Ω_W) | Write or delete a service storage item.
 
-    Writes/deletes a Service StorageItem blob
+    The caller may write its own storage or the storage of a service it
+    supervises. A zero-length value deletes the item. On success, register 7
+    receives the previous value's length or ``NONE`` if the key was absent.
 
     Parameters
     ----------
     registers: List[int]
+        Target service in register 7 and key and value address/length pairs in
+        registers 8–11. The self-service sentinel selects the caller.
     memory: PVMMemory
+        Guest memory containing the key and value.
     service: ServiceAccount
+        The calling service account.
     service_id: int
+        The calling service's identifier.
     services: ServicesState
+        The accumulation state used for storage and account updates.
     invocation_output: InvocationMutationOutput
-    logger: PVMLogger
+        Receives the status and result register. Inaccessible guest memory
+        causes a panic. ``WHO``, ``HUH``, and ``FULL`` report a missing target,
+        a caller without write authority, and a footprint that exceeds the
+        combined balance or a storage counter's range.
+    logger: PVMLogger | None
+        Optional PVM trace logger.
+    modified_accounts: set[int] | None
+        Receives the target ID when the storage update succeeds.
 
     Returns
-    ----------
+    -------
     None
     """
-    logger and logger.hc_regs(f"WRITE", "general")
-    k_o = int(registers[7])   # offset to read storage_item_key from memory
-    k_z = int(registers[8])   # length to read storage_item_key from memory
-    v_o = int(registers[9])   # offset to write storage_item_value from memory
-    v_z = int(registers[10])  # length to write storage_item_value from memory
+    logger and logger.hc_regs("WRITE", "accumulate")
+    target, key_address, key_size, value_address, value_size = map(int, registers[7:12])
+    target = service_id if target == U64_MAX - 1 else target
+    try:
+        key = memory.read_bytes(key_address, key_size) if key_size else b''
+        value = memory.read_bytes(value_address, value_size) if value_size else b''
+    except PVMMemoryError:
+        invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
+        return
 
-    k = None
-    l = None
-    si = None
-    service_account = services.retrieve_service_account(service_id)
-    storage_key_mem_error = False
-    service_storage_item_mem_error = False
-    service_storage_item = None
+    invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    try:
+        account = service if target == service_id else services.retrieve_service_account(target)
+    except StateKeyNoResult:
+        invocation_output.registers[7] = HostCallResult.WHO.value
+        return
+    if service_id not in (target, services.effective_supervisor(target, account)):
+        invocation_output.registers[7] = HostCallResult.HUH.value
+        return
 
     try:
-        k = memory.read_bytes(k_o, k_z)  # GP k: service storage key
-
-        try:
-            if v_z == 0:
-                service_storage_item = None  # GP: bold_a (delete)
-            else:
-                service_storage_item = memory.read_bytes(v_o, v_z)  # GP: bold_a
-        except PVMMemoryError:
-            service_storage_item_mem_error = True  # GP: a = ∇
-
-        try:
-            si = services.retrieve_storage_item(service_id, k)
-            l = len(si)
-        except StateKeyNoResult:
-            si = bytes()
-            l = HostCallResult.NONE.value
-
-        # Note: update the footprint in advance, to correctly calculate the threshold balance
-        # In cases where we panic, this is roll backed anyway
-        if service_storage_item is None:
-            # Update storage footprint
-            if l != HostCallResult.NONE.value:
-                service_account.update_footprint_remove_storage_item(len(k), len(si))
+        previous = services.retrieve_storage_item(target, key)
+    except StateKeyNoResult:
+        previous = None
+    # Update the candidate footprint before checking the required balance.
+    if value:
+        if previous is None:
+            account.update_footprint_add_storage_item(len(key), len(value))
         else:
-            # Update storage footprint
-            if len(si) == 0:
-                service_account.update_footprint_add_storage_item(len(k), len(service_storage_item))
-            else:
-                service_account.update_footprint_update_storage_item(len(si), len(service_storage_item))
+            account.update_footprint_update_storage_item(len(previous), len(value))
+    elif previous is not None:
+        account.update_footprint_remove_storage_item(len(key), len(previous))
 
-    except PVMMemoryError:
-        storage_key_mem_error = True  # GP: k= ∇
-
-
-    if storage_key_mem_error or service_storage_item_mem_error:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-        logger and logger.hc_log("WRITE PANIC", f"l={l}  s={service_id} mu_k={k}")
-    elif service_account.threshold_balance > service_account.balance:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    if not account.can_cover_footprint():
         invocation_output.registers[7] = HostCallResult.FULL.value
-        logger and logger.hc_log("WRITE FULL", f"l={l}  s={service_id} mu_k={k.hex()}")
-    else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = l
-        if service_storage_item is None:
-            services.delete_storage_item(
-                service_account_id=service_id,
-                storage_item_hash=k
-            )
-            logger and logger.hc_log("WRITE DELETE", f"l={l}  s={service_id} mu_k={k.hex()} si={len(si)} (delete_storage_item)")
+        return
+    if value:
+        services.store_storage_item(target, key, value)
+    elif previous is not None:
+        services.delete_storage_item(target, key)
 
-        else:
-            services.store_storage_item(
-                service_account_id=service_id,
-                storage_key=k,
-                value=service_storage_item,
-            )
-
-            if len(si) == 0:
-                logger and logger.hc_log("WRITE NONE", f"l={l}  s={service_id} mu_k={k.hex()} si=null v={service_storage_item.hex()} (update_footprint_add_storage_item)")
-            else:
-                logger and logger.hc_log("WRITE OK", f"l={l}  s={service_id} mu_k={k.hex()} si={len(si)} v={service_storage_item.hex()} (update_footprint_add_storage_item)")
-
-        services.store_service_account(service_id, service_account)
-
-        logger and logger.hc_log("WRITE storage",f"a_o={service_account.footprint_storage_bytes} a_i={service_account.footprint_storage_items}")
+    services.store_service_account(target, account)
+    if modified_accounts is not None:
+        modified_accounts.add(target)
+    invocation_output.registers[7] = HostCallResult.NONE.value if previous is None else len(previous)
 
 
 @hostcall(703)
@@ -371,9 +344,11 @@ def hc_info(
         invocation_output: InvocationMutationOutput,
         logger: PVMLogger):
     """
-    GP-0.8.0-section:B.5 (Ω_I) | General host function: info.
+    GP-0.8.1-section:B.5.3 (Ω_I) | Copy a slice of encoded service account data.
 
-    Writes ServiceAccount into PVM memory
+    The encoding includes the supervisor ID, its creation slot, and the
+    supervisor balance. Register 7 receives its full length or ``NONE`` when
+    the service is missing.
 
     Parameters
     ----------
@@ -394,11 +369,9 @@ def hc_info(
     # GP: bold_t
     try:
         if reg7 == U64_MAX - 1:
-            # Note: when looking up our own service,we shoudl include pending changes
             service_account = services.retrieve_service_account(service_id)
         else:
-            # Note: when looking up another service, skip pending changes (parallel accumulation isolation)
-            target_service_id = reg7 % U32_MAX
+            target_service_id = int(reg7)
             service_account = services.retrieve_service_account(target_service_id)
     except StateKeyNoResult:
         service_account = None  # GP: t = ∅
@@ -409,7 +382,10 @@ def hc_info(
     if service_account is not None:
         # GP: bold_v
         service_account_bytes = service_account.code_hash
+        service_account_bytes += U32.encode(service_account.supervisor).to_bytes()
+        service_account_bytes += U32.encode(service_account.supervisor_creation_slot).to_bytes()
         service_account_bytes += U64.encode(service_account.balance).to_bytes()
+        service_account_bytes += U64.encode(service_account.supervisor_balance).to_bytes()
         service_account_bytes += U64.encode(service_account.threshold_balance).to_bytes()
         service_account_bytes += U64.encode(service_account.gas_limit_accumulate).to_bytes()
         service_account_bytes += U64.encode(service_account.gas_limit_on_transfer).to_bytes()
@@ -434,7 +410,8 @@ def hc_info(
     else:
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
         invocation_output.registers[7] = len(service_account_bytes)
-        invocation_output.memory.write_bytes(o, service_account_bytes[f:f + l])
+        if l:
+            invocation_output.memory.write_bytes(o, service_account_bytes[f:f + l])
         logger and logger.hc_log("INFO OK", f"s={service_id} bytes={len(service_account_bytes)}")
 
 
@@ -452,7 +429,7 @@ def hc_fetch(
         invocation_output: InvocationMutationOutput,
         logger: PVMLogger):
     """
-    GP-0.8.0-section:B.5 (Ω_Y) | General host function: fetch.
+    GP-0.8.1-section:B.5.1 (Ω_Y) | Copy a slice of data exposed by the invocation.
 
     Fetch the data defined by this Fetch into the given target buffer.
     target: The buffer to write the fetched data into.
@@ -546,7 +523,7 @@ def hc_fetch(
                 U16.encode(gp_const.MAXIMUM_NUMBER_EXTRINSICS_WORK_PACKAGE) +
                 U16.encode(gp_const.UNAVAILABLE_WORK_REPLACEMENT_PERIOD) +
                 U32.encode(gp_const.MAXIMUM_SIZE_IS_AUTH_CODE) +
-                U32.encode(gp_const.MAXIMUM_SIZE_WORK_PACKAGE) +
+                U32.encode(gp_const.MAXIMUM_WORK_PACKAGE_INPUT_SIZE) +
                 U32.encode(gp_const.MAXIMUM_SIZE_SERVICE_CODE) +
                 U32.encode(gp_const.MAXIMUM_NUMBER_IMPORTS_WORK_PACKAGE) +
                 U32.encode(gp_const.MAXIMUM_SIZE_ENCODED_WORK_REPORT) +
@@ -640,7 +617,8 @@ def hc_not_found(
         invocation_output: InvocationMutationOutput,
         logger: PVMLogger):
     logger and logger.hc_regs(f"NOT_FOUND", "general")
-    invocation_output.gas_limit = int(invocation_output.gas_limit) - 1000
+    gas_remaining = int(invocation_output.gas_limit) - 1000
+    invocation_output.gas_limit = max(0, gas_remaining)
     invocation_output.exit_condition = ExitCondition(
-        reason=ExitReason.out_of_gas if invocation_output.gas_limit < 0 else ExitReason.resume)
+        reason=ExitReason.out_of_gas if gas_remaining < 0 else ExitReason.resume)
     invocation_output.registers[7] = HostCallResult.WHAT.value

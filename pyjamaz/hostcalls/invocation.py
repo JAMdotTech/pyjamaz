@@ -16,18 +16,18 @@ from pyjamaz.pvm import PVMMemory
 from pyjamaz.pvm.constants import ExitReason, ExitCondition
 from pyjamaz.pvm.invocation import InvocationMutator, PVMInvocation, InvocationMutationOutput
 from pyjamaz.hostcalls.accumulate import hc_bless, hc_assign, hc_designate, hc_checkpoint, hc_upgrade, \
-    hc_transfer, hc_eject, hc_query, hc_solicit, hc_forget, hc_yield, hc_new, hc_provide
+    hc_transfer, hc_eject, hc_query, hc_solicit, hc_forget, hc_yield, hc_new, hc_provide, hc_supervisor
 from pyjamaz.hostcalls.constants import HostCallAccumulate, HostCallGeneral, HostCallDebug, HostCallRefine
 from pyjamaz.hostcalls.debug import hc_log
 from pyjamaz.hostcalls.general import hc_grow_heap, hc_gas, hc_lookup, hc_read, hc_write, hc_info, hc_fetch, hc_not_found
 from pyjamaz.hostcalls.gas import GAS_QUERY_COST
-from pyjamaz.hostcalls.refine import hc_historical_lookup, hc_export, hc_machine, hc_peek, \
+from pyjamaz.hostcalls.refine import hc_historical_lookup, hc_export, hc_compile, hc_machine, hc_peek, \
     hc_poke, hc_invoke, hc_expunge, hc_pages
 from pyjamaz.settings import DEBUG
 from pyjamaz.utils import format_hash
 
 
-# GP-0.8.0-section:B.4 | Accumulate Invocations
+# GP 0.8.1 §B.4 | Accumulate Invocations
 class AccumulateInvocationMutator(InvocationMutator):
 
     def __init__(self, post_entropy: EntropyState, accumulation_inputs: List[AccumulationInput]):
@@ -81,9 +81,12 @@ class AccumulateInvocationMutator(InvocationMutator):
                 hc_read(registers, memory, service, service_id, services, invocation_output, _pvm.log)
 
             case HostCallGeneral.write.value:
-                # GP-0.8.0-eq:B.12 | G
+                # GP 0.8.1 §B.5.3 (Ω_W)
                 service = services.retrieve_service_account(service_id)
-                hc_write(registers, memory, service, service_id, services, invocation_output, _pvm.log)
+                hc_write(
+                    registers, memory, service, service_id, services, invocation_output, _pvm.log,
+                    modified_accounts=invocation_context.context.modified_accounts,
+                )
 
             case HostCallGeneral.info.value:
                 # GP-0.8.0-eq:B.12 | G
@@ -137,6 +140,9 @@ class AccumulateInvocationMutator(InvocationMutator):
             case HostCallAccumulate.new.value:
                 hc_new(registers, memory, invocation_context, invocation_output, _pvm.log)
 
+            case HostCallAccumulate.supervisor.value:
+                hc_supervisor(registers, memory, invocation_context, invocation_output, _pvm.log)
+
             case HostCallAccumulate.forget.value:
                 hc_forget(registers, memory, invocation_context, invocation_output, _pvm.log)
 
@@ -161,7 +167,10 @@ def pvm_invoke_accumulate(
         post_entropy: EntropyState
 ) -> PvmAccumulateOutput:
     """
-    GP-0.8.0-eq:B.9 (Ψ_A) | Accumulation invocation function
+    GP-0.8.1-eq:B.9 (Ψ_A) | Invoke Accumulate for one service.
+
+    Credit incoming transfers before executing the service's code and include
+    the resulting account change in the initial invocation and savepoint.
 
     Parameters
     ----------
@@ -179,31 +188,27 @@ def pvm_invoke_accumulate(
 
     DEBUG and logging.debug(f'PVM invoke accumulate: s={service_id} input={[i.to_json() for i in accumulation_inputs]}')
 
+    modified_accounts = set()
     try:
 
         service_account = state_context.services.retrieve_service_account(service_id)
 
-        # Process transfers
-        x = [i for i in accumulation_inputs if i.deferred_transfer is not None]
-
-        if len(x) > 0:
-            service_account.balance += sum(r.deferred_transfer.amount for r in x)
-            DEBUG and logging.debug(f'Deferred transfers: Added {sum(r.deferred_transfer.amount for r in x)} to balance of service {service_id}')
+        # Credit each deferred transfer to its ordinary or supervisor balance.
+        transfers = [item.deferred_transfer for item in accumulation_inputs if item.deferred_transfer is not None]
+        if transfers:
+            service_account.balance += sum(t.amount for t in transfers if not t.to_supervisor_balance)
+            service_account.supervisor_balance += sum(t.amount for t in transfers if t.to_supervisor_balance)
             state_context.services.store_service_account(service_id, service_account)
+            modified_accounts.add(service_id)
 
         preimage_blob = state_context.services.retrieve_preimage(
             service_account_id=service_id,
             preimage_hash=service_account.code_hash
         )
 
-        preimage = Preimage.extract(preimage_blob)
-        serialized_program = preimage.serialized_program
-        program_metadata = preimage.program_name
     except StateKeyNoResult:
         # Program not found
         preimage_blob = None
-        serialized_program = None
-        program_metadata = None
         DEBUG and logging.debug(f'⚠️ Could not retrieve program for service={service_id}')
 
     if preimage_blob is None or len(preimage_blob) > MAXIMUM_SIZE_SERVICE_CODE:
@@ -212,7 +217,8 @@ def pvm_invoke_accumulate(
             deferred_transfers=[],
             accumulation_output=None,
             gas_used=0,
-            preimages=[]
+            preimages=[],
+            modified_accounts=modified_accounts,
         )
 
     argument_data = AccumulatePvmArguments(
@@ -225,7 +231,8 @@ def pvm_invoke_accumulate(
         accumulation_state=state_context,
         service_account_id=service_id,
         entropy=post_entropy.entropy[0],
-        timeslot=timeslot
+        timeslot=timeslot,
+        modified_accounts=modified_accounts,
     )
 
     pvm_invocation = PVMInvocation(
@@ -238,14 +245,14 @@ def pvm_invoke_accumulate(
     )
 
     marshalling_output = pvm_invocation.pvm_invoke_marshalling(
-        serialized_program=serialized_program,
+        serialized_program=preimage_blob,
         start_offset=PVM_MARSHALLING_OFFSET_ACCUMULATE,
         gas_limit=gas_limit,
         argument_data=argument_data,
-        program_name=program_metadata
+        program_name=Preimage.extract(preimage_blob).program_name,
     )
 
-    # GP-0.8.0-eq:B.13 (C)
+    # GP 0.8.1 Eq. B.12 (C) selects the context or its checkpoint.
     if marshalling_output.exit_condition.reason in [ExitReason.out_of_gas, ExitReason.panic]:
 
         output = PvmAccumulateOutput(
@@ -253,7 +260,8 @@ def pvm_invoke_accumulate(
             deferred_transfers=marshalling_output.context.savepoint_context.deferred_transfers,
             accumulation_output=marshalling_output.context.savepoint_context.invocation_output,
             gas_used=marshalling_output.gas_used,
-            preimages=marshalling_output.context.savepoint_context.preimages
+            preimages=marshalling_output.context.savepoint_context.preimages,
+            modified_accounts=marshalling_output.context.savepoint_context.modified_accounts,
         )
         logging.info(f'😱 PVM accumulate failed (s={service_id}): {marshalling_output.exit_condition.reason}')
     elif (marshalling_output.exit_condition.reason == ExitReason.halt
@@ -263,7 +271,8 @@ def pvm_invoke_accumulate(
             deferred_transfers=marshalling_output.context.context.deferred_transfers,
             accumulation_output=marshalling_output.exit_condition.value,
             gas_used=marshalling_output.gas_used,
-            preimages=marshalling_output.context.context.preimages
+            preimages=marshalling_output.context.context.preimages,
+            modified_accounts=marshalling_output.context.context.modified_accounts,
         )
         DEBUG and logging.debug(f'PVM accumulate successful, output=0x{output.accumulation_output.hex()}')
     else:
@@ -272,7 +281,8 @@ def pvm_invoke_accumulate(
             deferred_transfers=marshalling_output.context.context.deferred_transfers,
             accumulation_output=marshalling_output.context.context.invocation_output,
             gas_used=marshalling_output.gas_used,
-            preimages=marshalling_output.context.context.preimages
+            preimages=marshalling_output.context.context.preimages,
+            modified_accounts=marshalling_output.context.context.modified_accounts,
         )
         DEBUG and logging.debug(f'PVM accumulate successful, no output')
 
@@ -394,7 +404,7 @@ def pvm_invoke_is_authorized(
 
 
 
-# GP-0.8.0-section:B.3 | Refine Invocations
+# GP 0.8.1 §B.3 | Refine Invocations
 class RefineInvocationMutator(InvocationMutator):
     def __init__(
         self,
@@ -488,6 +498,18 @@ class RefineInvocationMutator(InvocationMutator):
                     logger=_pvm.log
                 )
 
+            case HostCallRefine.compile.value:
+                hc_compile(
+                    registers=registers,
+                    memory=memory,
+                    m_e=invocation_context,
+                    services=self.services,
+                    service_id=self.service_account_id,
+                    timeslot=self.timeslot,
+                    invocation_output=ctx_out,
+                    logger=_pvm.log,
+                )
+
             case HostCallRefine.machine.value:
                 hc_machine(
                     registers=registers,
@@ -560,25 +582,25 @@ def pvm_invoke_refine(
     extrinsics: List[List[bytes]]
 ) -> PvmRefineOutput:
     """
-    GP-0.8.0-eq:B.5 (Ψ_R) | the refine service-account invocation function
+    GP-0.8.1-eq:B.5 (Ψ_R) | Invoke Refine for one work item.
 
     Parameters
     ----------
     core_index: int
-        GP-0.8.0-eq:B.5: italic_c core index
+        Core index, c.
     work_item_index: int
-        GP-0.8.0-eq:B.5: italic_i index of workitem
+        Work-item index, i.
     work_package: WorkPackage
-        GP-0.8.0-eq:B.5: italic_p workpackage
+        Work package, p.
     authorizer_output: bytes
-        GP-0.8.0-eq:B.5: bold_r is_authorized output
+        Is-Authorized output, r.
     work_items_import_segments: List[List[bytes]]
-        GP-0.8.0-eq:B.5: bold_i_flat list of import segments per workitem
+        Import segments for each work item.
     export_segment_offset: int
-        GP-0.8.0-eq:B.5: c_cedie export segment offset
+        Number of segments exported by prior items in this work package.
     services_state: ServicesState
     extrinsics: List[List[bytes]]
-        GP-0.8.0-eq:B.6: x_flat list of extrinsics per workitem
+        Extrinsics for each work item (B.6).
 
     Returns
     -------
@@ -588,7 +610,7 @@ def pvm_invoke_refine(
     work_item = work_package.items[work_item_index]
     service_account_id = work_item.service
 
-    # GP-0.8.0-eq:B.5 (extract preimage data)
+    # GP 0.8.1 Eq. B.5 looks up the full program blob at the lookup anchor.
     preimage_data = services_state.historical_preimage_lookup(
         service_account_id,
         work_package.context.lookup_anchor_slot,
@@ -607,8 +629,6 @@ def pvm_invoke_refine(
             export_segments=[],
             gas_used=0
         )
-
-    preimage = Preimage.extract(preimage_data)
 
     work_package_hash = work_package.hash()
 
@@ -641,11 +661,11 @@ def pvm_invoke_refine(
     )
 
     marshalling_output = pvm_invocation.pvm_invoke_marshalling(
-        serialized_program=preimage.serialized_program,
+        serialized_program=preimage_data,
         start_offset=PVM_MARSHALLING_OFFSET_REFINE,
         gas_limit=work_item.refine_gas_limit,
         argument_data=argument_data,
-        program_name=preimage.program_name
+        program_name=Preimage.extract(preimage_data).program_name,
     )
 
     work_exec_result = WorkExecResult.from_exit_condition(marshalling_output.exit_condition)

@@ -132,10 +132,9 @@ class SafroleErrorCode(Serializable, enum.Enum):
     bad_ticket_order = 2  # Tickets must be sorted.
     bad_ticket_proof = 3  # Invalid ticket ring proof.
     bad_ticket_attempt = 4  # Invalid ticket attempt value.
-    reserved = 5  # Reserved
+    useless_ticket = 5  # A submitted ticket was discarded by accumulator truncation.
     duplicate_ticket = 6  # Found a ticket duplicate.
     too_many_tickets = 7  # Found amount of tickets > K
-    ticket_not_retained = 8  # A submitted ticket was discarded by accumulator truncation.
 
 
 @dataclass
@@ -229,46 +228,44 @@ class AssurancesAfterGuaranteesOutput(Serializable):
 
 
 class AssurancesErrorCode(Serializable, enum.Enum):
-    report_timeout = 0
-    bad_attestation_parent = 1
-    bad_validator_index = 2
-    core_not_engaged = 3
-    bad_signature = 4
-    not_sorted_or_unique_assurers = 5
+    bad_validator_index = 0
+    core_not_engaged = 1
+    bad_signature = 2
+    not_sorted_or_unique_assurers = 3
 
 class GuaranteeErrorCode(Serializable, enum.Enum):
-    bad_core_index = 0,
-    future_report_slot = 1,
-    report_epoch_before_last = 2,
-    insufficient_guarantees = 3,
-    out_of_order_guarantee = 4,
-    not_sorted_or_unique_guarantors = 5,
-    wrong_assignment = 6,
-    core_engaged = 7,
-    anchor_not_recent = 8,
-    bad_service_id = 9,
-    bad_code_hash = 10,
-    dependency_missing = 11,
-    duplicate_package = 12,
-    bad_state_root = 13,
-    bad_beefy_mmr_root = 14,
-    core_unauthorized = 15,
-    bad_validator_index = 16,
-    work_report_gas_too_high = 17,
-    service_item_gas_too_low = 18,
-    too_many_dependencies = 19,
-    segment_root_lookup_invalid = 20,
-    bad_signature = 21,
-    work_report_too_big = 22,
-    banned_validator = 23,
-    lookup_anchor_not_recent = 24,
+    bad_core_index = 0
+    future_report_slot = 1
+    report_epoch_before_last = 2
+    insufficient_guarantees = 3
+    out_of_order_guarantee = 4
+    not_sorted_or_unique_guarantors = 5
+    wrong_assignment = 6
+    core_engaged = 7
+    anchor_not_recent = 8
+    bad_service_id = 9
+    bad_code_hash = 10
+    dependency_missing = 11
+    duplicate_package = 12
+    bad_state_root = 13
+    bad_beefy_mmr_root = 14
+    core_unauthorized = 15
+    bad_validator_index = 16
+    work_report_gas_too_high = 17
+    service_item_gas_too_low = 18
+    too_many_dependencies = 19
+    segment_root_lookup_invalid = 20
+    bad_signature = 21
+    work_report_too_big = 22
+    banned_validator = 23
+    lookup_anchor_not_recent = 24
     missing_work_results = 25
     bad_anchor_slot = 26
     bad_erasure_shards = 27
-    authorizer_gas_too_high = 28
-    refine_load_too_high = 29
-    bundle_length_too_high = 30
-    exports_count_mismatch = 31
+    refine_load_too_high = 28
+    bad_exports_count = 29
+    bundle_too_big = 30
+    auth_gas_too_high = 31
 
 
 @dataclass
@@ -287,6 +284,7 @@ class StatisticsOutput(Serializable):
 class ServicesErrorCode(Serializable, enum.Enum):
     preimage_unneeded = 0
     preimages_not_sorted_unique = 1
+    preimages_too_big = 2
 
 
 @dataclass

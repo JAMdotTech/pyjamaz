@@ -4,11 +4,11 @@ services:
     build: .
     image: jamdottech/pyjamaz
     volumes:
-      - 'pyjamaz-data-alice:/app/pyjamaz/data'
+      - 'pyjamaz-gp081-data-alice:/var/lib/pyjamaz'
       - './data/traces-alice:/app/pyjamaz/data/traces'
     restart: unless-stopped
-    #command: 'run --seed 0x0000000000000000000000000000000000000000000000000000000000000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
-    command: 'run --seed 0x0000000000000000000000000000000000000000000000000000000000000000 --host 0.0.0.0 --port 9000 --ts 12'
+    #command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0000000000000000000000000000000000000000000000000000000000000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
+    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0000000000000000000000000000000000000000000000000000000000000000 --host 0.0.0.0 --port 9000 --ts 12'
     ports:
       - '9000:9000'
       - '19800:19800'
@@ -20,11 +20,11 @@ services:
     build: .
     image: jamdottech/pyjamaz
     volumes:
-      - 'pyjamaz-data-bob:/app/pyjamaz/data'
+      - 'pyjamaz-gp081-data-bob:/var/lib/pyjamaz'
       - './data/traces-bob:/app/pyjamaz/data/traces'
     restart: unless-stopped
-#    command: 'run --seed 0x0100000001000000010000000100000001000000010000000100000001000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
-    command: 'run --seed 0x0100000001000000010000000100000001000000010000000100000001000000 --host 0.0.0.0 --port 9000 --ts 12'
+#    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0100000001000000010000000100000001000000010000000100000001000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
+    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0100000001000000010000000100000001000000010000000100000001000000 --host 0.0.0.0 --port 9000 --ts 12'
     ports:
       - '9001:9000'
       - '19801:19800'
@@ -36,11 +36,11 @@ services:
     build: .
     image: jamdottech/pyjamaz
     volumes:
-      - 'pyjamaz-data-charlie:/app/pyjamaz/data'
+      - 'pyjamaz-gp081-data-charlie:/var/lib/pyjamaz'
       - './data/traces-charlie:/app/pyjamaz/data/traces'
     restart: unless-stopped
-#    command: 'run --seed 0x0200000002000000020000000200000002000000020000000200000002000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
-    command: 'run --seed 0x0200000002000000020000000200000002000000020000000200000002000000 --host 0.0.0.0 --port 9000 --ts 12'
+#    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0200000002000000020000000200000002000000020000000200000002000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
+    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0200000002000000020000000200000002000000020000000200000002000000 --host 0.0.0.0 --port 9000 --ts 12'
     ports:
       - '9002:9000'
       - '19802:19800'
@@ -52,11 +52,11 @@ services:
     build: .
     image: jamdottech/pyjamaz
     volumes:
-      - 'pyjamaz-data-dave:/app/pyjamaz/data'
+      - 'pyjamaz-gp081-data-dave:/var/lib/pyjamaz'
       - './data/traces-dave:/app/pyjamaz/data/traces'
     restart: unless-stopped
-#    command: 'run --seed 0x0300000003000000030000000300000003000000030000000300000003000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
-    command: 'run --seed 0x0300000003000000030000000300000003000000030000000300000003000000 --host 0.0.0.0 --port 9000 --ts 12'
+#    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0300000003000000030000000300000003000000030000000300000003000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
+    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0300000003000000030000000300000003000000030000000300000003000000 --host 0.0.0.0 --port 9000 --ts 12'
     ports:
       - '9003:9000'
       - '19803:19800'
@@ -68,11 +68,11 @@ services:
     build: .
     image: jamdottech/pyjamaz
     volumes:
-      - 'pyjamaz-data-eve:/app/pyjamaz/data'
+      - 'pyjamaz-gp081-data-eve:/var/lib/pyjamaz'
       - './data/traces-eve:/app/pyjamaz/data/traces'
     restart: unless-stopped
-#    command: 'run --seed 0x0400000004000000040000000400000004000000040000000400000004000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
-    command: 'run --seed 0x0400000004000000040000000400000004000000040000000400000004000000 --host 0.0.0.0 --port 9000 --ts 12'
+#    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0400000004000000040000000400000004000000040000000400000004000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
+    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0400000004000000040000000400000004000000040000000400000004000000 --host 0.0.0.0 --port 9000 --ts 12'
     ports:
       - '9004:9000'
       - '19804:19800'
@@ -84,11 +84,11 @@ services:
     build: .
     image: jamdottech/pyjamaz
     volumes:
-      - 'pyjamaz-data-ferdie:/app/pyjamaz/data'
+      - 'pyjamaz-gp081-data-ferdie:/var/lib/pyjamaz'
       - './data/traces-ferdie:/app/pyjamaz/data/traces'
     restart: unless-stopped
-#    command: 'run --seed 0x0500000005000000050000000500000005000000050000000500000005000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
-    command: 'run --seed 0x0500000005000000050000000500000005000000050000000500000005000000 --host 0.0.0.0 --port 9000 --ts 12'
+#    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0500000005000000050000000500000005000000050000000500000005000000 --host 0.0.0.0 --port 9000 --ts 12 --record-traces /app/pyjamaz/data/traces'
+    command: 'run --db-path /var/lib/pyjamaz/db --seed 0x0500000005000000050000000500000005000000050000000500000005000000 --host 0.0.0.0 --port 9000 --ts 12'
     ports:
       - '9005:9000'
       - '19805:19800'
@@ -98,12 +98,12 @@ services:
 
 volumes:
   pyjamaz-blocks:
-  pyjamaz-data-alice:
-  pyjamaz-data-bob:
-  pyjamaz-data-charlie:
-  pyjamaz-data-dave:
-  pyjamaz-data-eve:
-  pyjamaz-data-ferdie:
+  pyjamaz-gp081-data-alice:
+  pyjamaz-gp081-data-bob:
+  pyjamaz-gp081-data-charlie:
+  pyjamaz-gp081-data-dave:
+  pyjamaz-gp081-data-eve:
+  pyjamaz-gp081-data-ferdie:
   pyjamaz-traces-alice:
   pyjamaz-traces-bob:
   pyjamaz-traces-charlie:

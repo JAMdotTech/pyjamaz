@@ -4,7 +4,7 @@ from typing import Dict, List, Optional, Sequence
 from bandersnatch_vrfs import RingContext, vrf_output
 
 from pyjamaz.graypaper_constants import ticket_entries, EPOCH_TIMESLOTS, TICKET_SUBMISSION_END_SLOT, \
-    MAXIMUM_EXTRINSIC_TICKETS
+    MAXIMUM_EXTRINSIC_TICKETS, MAXIMUM_EXTRINSIC_PREIMAGES, MAXIMUM_EXTRINSIC_PREIMAGE_BYTES
 from pyjamaz.hashing import blake2b_256_hash
 from pyjamaz.models.block import TicketEnvelope, Assurance, Preimage
 from pyjamaz.models.common import TicketBody, WorkPackage, Guarantee
@@ -21,7 +21,7 @@ class BlockExtrinsicCollector:
         self.own_tickets_next: List[bytes] = []
         self.own_tickets_current: List[bytes] = []
         self.guarentees_queue: Dict[bytes, Guarantee] = {}
-        self.assurances_queue: List[Assurance] = []
+        self.assurances_queue: Dict[tuple[bytes, int], Assurance] = {}
         self.preimage_queue: List[Preimage] = []
         self.ring_data = ring_data
 
@@ -146,33 +146,50 @@ class BlockExtrinsicCollector:
         self.guarentees_queue = {}
         return guarentees
 
-    def add_assurance(self, assurance: Assurance):
-        self.assurances_queue.append(assurance)
+    def add_assurance(self, parent_hash: bytes, assurance: Assurance) -> None:
+        """Keep the latest assurance for a parent and validator index."""
+        self.assurances_queue[(bytes(parent_hash), assurance.validator_index)] = assurance
 
-    def collect_assurances(self) -> List[Assurance]:
-        assurances = self.assurances_queue
-        self.assurances_queue = []
-        return assurances
+    def collect_assurances(self, parent_hash: bytes) -> List[Assurance]:
+        """Drain the queue and return the chosen parent's assurances in validator order."""
+        assurances = [
+            assurance for (signing_parent, _), assurance in self.assurances_queue.items()
+            if signing_parent == parent_hash
+        ]
+        self.assurances_queue.clear()
+        return sorted(assurances, key=lambda assurance: assurance.validator_index)
 
     def add_preimage(self, preimage: Preimage):
         self.preimage_queue.append(preimage)
         logging.info(f"🖼️ Added preimage: {format_hash(blake2b_256_hash(preimage.blob))} for service: {preimage.requester}")
 
     def collect_preimages(self, service_state: ServicesState) -> List[Preimage]:
-        # Check which of present preimages are actually requested
+        """GP-0.8.1-eq:12.35-12.38 | Collect requested preimages in service and payload order.
+
+        Apply both block limits to the number of entries and their raw payload bytes.
+        Duplicate and individually oversized entries are discarded. Unrequested
+        data and otherwise eligible overflow stay queued for a later block.
+        """
         preimages = []
-        new_queue = []
+        pending = []
+        total_bytes = 0
+        previous = None
+        for preimage in sorted(self.preimage_queue, key=Preimage.sort_key):
+            size = preimage.length()
+            if preimage == previous or size > MAXIMUM_EXTRINSIC_PREIMAGE_BYTES:
+                continue
+            previous = preimage
 
-        # Sort preimages as requited per GP
-        self.preimage_queue = sorted(self.preimage_queue, key=lambda p: p.sort_key())
+            # GP-0.8.1-eq:12.35,12.38: keep otherwise eligible overflow for a later block.
+            if (len(preimages) >= MAXIMUM_EXTRINSIC_PREIMAGES
+                    or total_bytes + size > MAXIMUM_EXTRINSIC_PREIMAGE_BYTES
+                    or not service_state.is_preimage_needed(preimage)):
+                pending.append(preimage)
+                continue
+            preimages.append(preimage)
+            total_bytes += size
 
-        for preimage in self.preimage_queue:
-            if service_state.is_preimage_needed(preimage):
-                preimages.append(preimage)
-            else:
-                new_queue.append(preimage)
-
-        self.preimage_queue = new_queue
+        self.preimage_queue = pending
 
         return preimages
 

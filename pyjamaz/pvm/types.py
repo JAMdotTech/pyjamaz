@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import List, Union, Type, T, Optional, Sequence
 
 from jamcodec.base import JamBytes, JamCodecType
-from jamcodec.exceptions import RemainingScaleBytesNotEmptyException
+from jamcodec.exceptions import InvalidScaleTypeValueException, RemainingScaleBytesNotEmptyException
 from jamcodec.mixins import Serializable
 from jamcodec.types import VarInt64, Array, U8 as JU8, BitArray, UnsignedInteger, Bytes
 
@@ -22,10 +22,10 @@ from pyjamaz.pvm.exceptions import PVMMemoryError, PVMGasError
 
 
 def validate_pvm_gas(gas: int) -> int:
-    """GP-0.8.0-eq:4.23 / GP-0.8.0-eq:A.1: validate unsigned 64-bit gas before changing VM state
+    """GP-0.8.1-eq:4.23,A.1 | Validate the unsigned 64-bit gas budget.
 
-    Hostcall costs can return a negative counter on OOG; that result is
-    terminal and cannot be supplied as a new PVM execution budget
+    Check the budget before changing VM state. Host-call exhaustion clamps
+    the remaining gas to zero (B.14).
     """
     value = index(gas)
     if not 0 <= value < 1 << 64:
@@ -201,11 +201,13 @@ class PVMCode(Serializable):
         jump_table_entry_size = JU8.decode(scale_bytes)
         code_length = VarInt64.decode(scale_bytes)
 
-        # GP #559: validate declared sizes before decoding either payload.
+        # GP 0.8.1 (A.2): validate declared sizes before decoding either payload.
         if code_length > PVM_MAX_CODE_SIZE:
             raise ValueError(f"PVM code length exceeds {PVM_MAX_CODE_SIZE} bytes: {code_length}")
         if jump_table_entry_count > PVM_MAX_JUMP_TABLE_ENTRIES:
             raise ValueError(f"PVM jump table exceeds {PVM_MAX_JUMP_TABLE_ENTRIES} entries: {jump_table_entry_count}")
+        if jump_table_entry_size > 4:
+            raise ValueError(f"PVM jump table entry width exceeds four bytes: {jump_table_entry_size}")
 
         jump_table = Array(UnsignedInteger(jump_table_entry_size * 8), jump_table_entry_count).decode(scale_bytes)
         code = Array(JU8, code_length).decode(scale_bytes)
@@ -336,12 +338,15 @@ class PVMProgram(Serializable):
 
     @classmethod
     def from_serialized_bytes(cls, serialized_program: bytes, argument_contents: bytes, name: Optional[str]) -> Optional['PVMProgram']:
-        """
-        GP-0.8.0-eq:A.41 (function_Y)
+        """GP-0.8.1-eq:A.41-A.42 (function Y) | Decode the standard program blob.
+
+        Consume its metadata prefix before loading code and initializing the
+        registers and memory. Return ``None`` for invalid encoding or an
+        input or memory layout that exceeds the applicable size limit.
         """
         from pyjamaz.pvm import PVMMemory
 
-        # GP-0.8.0-eq:A.41
+        # GP 0.8.1 Eq. A.41
         if len(argument_contents) > PVM_INPUT_DATA_SIZE:
             return None
 
@@ -349,26 +354,26 @@ class PVMProgram(Serializable):
 
             jam_bytes = JamBytes(serialized_program)
 
-            if settings.DEBUG:
-                override_heap_mem_pages = None
-                if name in settings.DEBUG_PROGRAM_OVERRIDE:
-                    with open(settings.DEBUG_PROGRAM_OVERRIDE.get(name)['file'], 'rb') as fp:
-                        jam_bytes = JamBytes(fp.read())
-                        override_heap_mem_pages = settings.DEBUG_PROGRAM_OVERRIDE.get(name)['heap_mem_pages']
+            override_heap_mem_pages = None
+            if settings.DEBUG and name in settings.DEBUG_PROGRAM_OVERRIDE:
+                override = settings.DEBUG_PROGRAM_OVERRIDE[name]
+                with open(override['file'], 'rb') as fp:
+                    jam_bytes = JamBytes(fp.read())
+                override_heap_mem_pages = override['heap_mem_pages']
 
-                        metadata = Bytes.decode(jam_bytes)
+            Bytes.decode(jam_bytes)  # The metadata prefix is opaque to the VM.
 
-            # GP-0.8.0-eq:A.42 (|o|)
+            # GP 0.8.1 Eq. A.42 (|o|)
             pvm_rom_size = int.from_bytes(jam_bytes.get_next_bytes(3), byteorder='little')
-            # GP-0.8.0-eq:A.42 (|w|)
+            # GP 0.8.1 Eq. A.42 (|w|)
             pvm_heap_size = int.from_bytes(jam_bytes.get_next_bytes(3), byteorder='little')
-            # GP-0.8.0-eq:A.42 (z)
+            # GP 0.8.1 Eq. A.42 (z)
             heap_mem_pages = int.from_bytes(jam_bytes.get_next_bytes(2), byteorder='little')
-            # GP-0.8.0-eq:A.42 (s)
+            # GP 0.8.1 Eq. A.42 (s)
             stack_mem_size = int.from_bytes(jam_bytes.get_next_bytes(3), byteorder='little')
-            # GP-0.8.0-eq:A.42 (o)
+            # GP 0.8.1 Eq. A.42 (o)
             pvm_rom_contents = jam_bytes.get_next_bytes(pvm_rom_size)
-            # GP-0.8.0-eq:A.42 (w)
+            # GP 0.8.1 Eq. A.42 (w)
             pvm_heap_contents = jam_bytes.get_next_bytes(pvm_heap_size)
 
             pvm_code_size = int.from_bytes(jam_bytes.get_next_bytes(4), byteorder='little')
@@ -376,10 +381,10 @@ class PVMProgram(Serializable):
             if jam_bytes.get_remaining_length():
                 return None
 
-            if settings.DEBUG and override_heap_mem_pages:
+            if override_heap_mem_pages:
                 heap_mem_pages = override_heap_mem_pages
 
-            # GP-0.8.0-eq:A.45
+            # GP 0.8.1 Eq. A.45
             if (5 * PVM_INIT_ZONE_SIZE +
                 PVMMemory.zone_size(pvm_rom_size) +
                 PVMMemory.zone_size(pvm_heap_size + heap_mem_pages * PVM_PAGE_SIZE) +
@@ -403,7 +408,7 @@ class PVMProgram(Serializable):
             else:
                 return None
 
-        except (RemainingScaleBytesNotEmptyException, ValueError, IndexError):
+        except (InvalidScaleTypeValueException, RemainingScaleBytesNotEmptyException, ValueError, IndexError):
             pass
 
         return None

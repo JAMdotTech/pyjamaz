@@ -1,6 +1,6 @@
 {
   "hostcall": "hc_eject",
-  "description": "Tests eject failure when preimage is not old enough,should return HUH",
+  "description": "Eject returns HUH when the service was created in the current slot.",
   "initial-registers": [
     0,
     0,
@@ -42,12 +42,11 @@
       "99": {
         "code_hash": "2a00000000000000000000000000000000000000000000000000000000000000",
         "balance": 50000,
-        "footprint_storage_items": 2,
-        "footprint_storage_bytes": 200
+        "footprint_storage_items": 0,
+        "footprint_storage_bytes": 0,
+        "supervisor": 42,
+        "creation_slot": 1020
       }
-    },
-    "preimage_availability": {
-      "99:abababababababababababababababababababababababababababababababab:119": [0, 1000]
     }
   },
   "expected-regs": [
