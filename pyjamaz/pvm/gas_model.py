@@ -195,7 +195,7 @@ def instruction_registers(code: bytes, pc: int, *, polkavm_cmov: bool = False) -
         return b, a
 
     if scheme == InstructionType.reg_reg_reg:
-        dest = 1 << min(12, _byte(code, pc + 2))
+        dest = 1 << min(12, _byte(code, pc + 2) & 15)
         return (a | b | dest if opcode in _CONDITIONAL_MOVES and not polkavm_cmov else a | b), dest
 
     raise ValueError(f"unsupported instruction scheme {scheme}")

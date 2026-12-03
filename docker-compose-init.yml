@@ -3,43 +3,43 @@ services:
   pyjamaz-alice:
     build: .
     volumes:
-      - 'pyjamaz-data-alice:/app/pyjamaz/data'
-    command: 'init --seed 0x0000000000000000000000000000000000000000000000000000000000000000 --chainspec=docker --force-overwrite'
+      - 'pyjamaz-gp081-data-alice:/var/lib/pyjamaz'
+    command: 'init --db-path /var/lib/pyjamaz/db --seed 0x0000000000000000000000000000000000000000000000000000000000000000 --chainspec=docker --force-overwrite'
 
   pyjamaz-bob:
     build: .
     volumes:
-      - 'pyjamaz-data-bob:/app/pyjamaz/data'
-    command: 'init --seed 0x0000000000000000000000000000000000000000000000000000000000000001 --chainspec=docker --force-overwrite'
+      - 'pyjamaz-gp081-data-bob:/var/lib/pyjamaz'
+    command: 'init --db-path /var/lib/pyjamaz/db --seed 0x0100000001000000010000000100000001000000010000000100000001000000 --chainspec=docker --force-overwrite'
 
   pyjamaz-charlie:
     build: .
     volumes:
-      - 'pyjamaz-data-charlie:/app/pyjamaz/data'
-    command: 'init --seed 0x0000000000000000000000000000000000000000000000000000000000000002 --chainspec=docker --force-overwrite'
+      - 'pyjamaz-gp081-data-charlie:/var/lib/pyjamaz'
+    command: 'init --db-path /var/lib/pyjamaz/db --seed 0x0200000002000000020000000200000002000000020000000200000002000000 --chainspec=docker --force-overwrite'
 
   pyjamaz-dave:
     build: .
     volumes:
-      - 'pyjamaz-data-dave:/app/pyjamaz/data'
-    command: 'init --seed 0x0000000000000000000000000000000000000000000000000000000000000003 --chainspec=docker --force-overwrite'
+      - 'pyjamaz-gp081-data-dave:/var/lib/pyjamaz'
+    command: 'init --db-path /var/lib/pyjamaz/db --seed 0x0300000003000000030000000300000003000000030000000300000003000000 --chainspec=docker --force-overwrite'
 
   pyjamaz-eve:
     build: .
     volumes:
-      - 'pyjamaz-data-eve:/app/pyjamaz/data'
-    command: 'init --seed 0x0000000000000000000000000000000000000000000000000000000000000004 --chainspec=docker --force-overwrite'
+      - 'pyjamaz-gp081-data-eve:/var/lib/pyjamaz'
+    command: 'init --db-path /var/lib/pyjamaz/db --seed 0x0400000004000000040000000400000004000000040000000400000004000000 --chainspec=docker --force-overwrite'
 
   pyjamaz-ferdie:
     build: .
     volumes:
-      - 'pyjamaz-data-ferdie:/app/pyjamaz/data'
-    command: 'init --seed 0x0000000000000000000000000000000000000000000000000000000000000005 --chainspec=docker --force-overwrite'
+      - 'pyjamaz-gp081-data-ferdie:/var/lib/pyjamaz'
+    command: 'init --db-path /var/lib/pyjamaz/db --seed 0x0500000005000000050000000500000005000000050000000500000005000000 --chainspec=docker --force-overwrite'
 
 volumes:
-  pyjamaz-data-alice:
-  pyjamaz-data-bob:
-  pyjamaz-data-charlie:
-  pyjamaz-data-dave:
-  pyjamaz-data-eve:
-  pyjamaz-data-ferdie:
+  pyjamaz-gp081-data-alice:
+  pyjamaz-gp081-data-bob:
+  pyjamaz-gp081-data-charlie:
+  pyjamaz-gp081-data-dave:
+  pyjamaz-gp081-data-eve:
+  pyjamaz-gp081-data-ferdie:

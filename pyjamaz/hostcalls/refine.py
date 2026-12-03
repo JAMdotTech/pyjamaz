@@ -1,11 +1,8 @@
 from typing import List
 
-from pyjamaz import settings
-
 from jamcodec.base import JamBytes
-from jamcodec.types import U64
+from jamcodec.exceptions import InvalidScaleTypeValueException, RemainingScaleBytesNotEmptyException
 
-from pyjamaz.exceptions import StateKeyNoResult
 from pyjamaz.graypaper_constants import EC_SEGMENT_SIZE, MAXIMUM_NUMBER_EXPORTS_WORK_PACKAGE, PVM_PAGE_SIZE
 from pyjamaz.models.state import ServicesState
 from pyjamaz.pvm import PVMInterpreter
@@ -17,11 +14,20 @@ from pyjamaz.pvm.invocation import InvocationMutationOutput, PVMLogger
 from pyjamaz.hostcalls.constants import HostCallResult, InnerPVMResult
 from pyjamaz.hostcalls.models import RefineInvocationContext, IntegratedPVM
 from pyjamaz.hostcalls import hostcall
-from pyjamaz.hostcalls.gas import gas_cost_by_size, pages_cost, invoke_cost
+from pyjamaz.hostcalls.gas import compile_cost, gas_cost_by_size, pages_cost, invoke_cost
 from pyjamaz.settings import PVM_DEBUGGER
 
-U32_MAX = 2 ** 32
-U64_MAX = 2 ** 64
+MAX_COMPILED_MODULES = 128
+MAX_INNER_MACHINES = 63
+SELF_SERVICE = 2**64 - 1
+
+
+def _historical_preimage(
+        services: ServicesState, service_id: int, timeslot: int, preimage_hash: bytes,
+) -> bytes | None:
+    if 0 <= service_id < 2**32 and services.service_exists(service_id):
+        return services.historical_preimage_lookup(service_id, timeslot, preimage_hash)
+    return None
 
 
 @hostcall(gas_cost_by_size(1125, (264, 11)))
@@ -33,51 +39,32 @@ def hc_historical_lookup(
         service_id: int,    #GP: s
         timeslot: int,  #GP: t
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None,
+) -> None:
+    """GP-0.8.1-section:B.5.2 (Ω_H) | Copy a service preimage at the lookup timeslot.
 
-    """
-    Make a lookup into the service's preimage store.
-    hash: The hash of the preimage to look up.
-    Returns the preimage or None if the preimage was not available.
-    --------------------------
-    haal preimage op adv serviceaccount, timeslot en preimagehash en schrijf (deels?) deze weg in memory
+    Register 7 selects the service. Registers 8–11 give the hash address,
+    destination, offset, and requested length. The result in register 7 is
+    the full preimage size or ``NONE`` if it was unavailable at that slot.
+    Inaccessible guest memory panics.
     """
     logger and logger.hc_regs(f"HISTORICAL_LOOKUP", "refine")
-    try:
-        service_account = services.retrieve_service_account(service_id)
-    except StateKeyNoResult:
-        service_account = None
-
-    reg7 = registers[7]
-    if reg7 == U64_MAX - 1 and service_account:
-        service_account_id = service_id
-    else:
-        try:
-            service_account_id = reg7 % U32_MAX
-            service_account = services.retrieve_service_account(service_account_id)
-        except StateKeyNoResult:
-            service_account = None  # bold_a = ∅
-
+    reg7 = int(registers[7])
+    service_account_id = service_id if reg7 == SELF_SERVICE else reg7
     h = int(registers[8])
     o = int(registers[9])
 
-    # GP: bold_v
-    preimage = None
-    mem_inaccessible = False
-    if service_account:
-        if memory.is_accessible(h, 32, MEM_R):
-            try:
-                preimage_hash = memory.read_bytes(h, 32)
-                preimage = services.historical_preimage_lookup(service_account_id, timeslot, preimage_hash) #(EQ 9.5), historical lookup
-            except PVMMemoryError:
-                mem_inaccessible = True   # bold_v = ∇
-        else:
-            mem_inaccessible = True  # bold_v = ∇
+    try:
+        preimage_hash = memory.read_bytes(h, 32)
+    except PVMMemoryError:
+        invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
+        return
+    preimage = _historical_preimage(services, service_account_id, timeslot, preimage_hash)
 
     f = min(registers[10], len(preimage or []))
     l = min(registers[11], len(preimage or []) - f)
 
-    if mem_inaccessible is True or not memory.is_accessible(o, l, MEM_W):
+    if not memory.is_accessible(o, l, MEM_W):
         logger and logger.hc_log("HISTORICAL LOOKUP PANIC", "")
         invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
     elif preimage is None:
@@ -129,60 +116,111 @@ def hc_export(
         logger and logger.hc_log("EXPORT OK", invocation_output.registers[7])
 
 
-@hostcall(gas_cost_by_size(1862, (112, 8)))
+@hostcall(compile_cost)
+def hc_compile(
+        registers: List[int],
+        memory: PVMMemory,
+        m_e: RefineInvocationContext,
+        services: ServicesState,
+        service_id: int,
+        timeslot: int,
+        invocation_output: InvocationMutationOutput,
+        logger: PVMLogger | None,
+) -> None:
+    """GP-0.8.1-section:B.5.2 (Ω_Γ) | Compile a raw PVM code blob.
+
+    Register 7 selects the source. Mode 0 reads the length in register 9 from
+    the memory address in register 8. Mode 1 reads a 32-byte preimage hash at
+    that address and selects a slice using register 9 for length, register 10
+    for offset, and register 11 for the service ID. The self-service sentinel
+    selects the caller. The preimage must be available at the lookup timeslot.
+
+    Register 7 receives the lowest free module handle on success, ``FULL``
+    when all handles are reserved, ``NONE`` when a preimage is unavailable,
+    or ``HUH`` for an invalid mode or code blob. Modules referenced by live
+    machines keep their handles reserved. Inaccessible guest memory panics.
+    """
+    logger and logger.hc_regs('COMPILE', 'refine')
+
+    reserved_handles = m_e.compiled_modules.keys() | {
+        machine.module_handle for machine in m_e.inner_pvm_lookup.values()
+    }
+    invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    if len(reserved_handles) >= MAX_COMPILED_MODULES:
+        invocation_output.registers[7] = HostCallResult.FULL.value
+        return
+
+    mode, address, length, offset, owner = map(int, registers[7:12])
+    try:
+        if mode == 0:
+            blob = memory.read_bytes(address, length)
+        elif mode == 1:
+            preimage_hash = memory.read_bytes(address, 32)
+            target = service_id if owner == SELF_SERVICE else owner
+            preimage = _historical_preimage(services, target, timeslot, preimage_hash)
+            if preimage is None:
+                invocation_output.registers[7] = HostCallResult.NONE.value
+                return
+            blob = preimage[offset:offset + length]
+        else:
+            invocation_output.registers[7] = HostCallResult.HUH.value
+            return
+    except PVMMemoryError:
+        invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
+        return
+
+    try:
+        code = PVMCode.from_jam_bytes(JamBytes(blob))
+    except (InvalidScaleTypeValueException, RemainingScaleBytesNotEmptyException, ValueError, IndexError):
+        invocation_output.registers[7] = HostCallResult.HUH.value
+        return
+    if not code.is_valid():
+        invocation_output.registers[7] = HostCallResult.HUH.value
+        return
+
+    handle = next(index for index in range(MAX_COMPILED_MODULES) if index not in reserved_handles)
+    m_e.compiled_modules[handle] = code
+    invocation_output.registers[7] = handle
+
+
+@hostcall(1862)
 def hc_machine(
         registers: List[int],
         memory: PVMMemory,
         m_e: RefineInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None,
+) -> None:
+    """GP-0.8.1-section:B.5.2 (Ω_M) | Instantiate a compiled module.
+
+    Register 7 supplies the compiled module handle and register 8 supplies
+    the initial program counter, which must be an instruction boundary.
+    The new machine starts with empty memory. Register 7 receives its handle,
+    ``FULL`` if the machine table is full, ``WHO`` if the module is unknown,
+    or ``HUH`` if the program counter is invalid.
     """
-    Create a new instance of a PVM.
-    code: The code of the PVM.
-    program_counter: The initial program counter value of the PVM.
-    Returns the handle of the PVM or Err if the creation was unsuccessful.
-    --------------------------
-    Initializeerd een nieuwe PVM instance
-    """
-    logger and logger.hc_regs(f"MACHINE", "refine")
+    logger and logger.hc_regs('MACHINE', 'refine')
 
-    p_o = int(registers[7])
-    p_z = int(registers[8])
-    i = int(registers[9])
-
-    program_blob = None
-    if memory.is_accessible(p_o, p_z, MEM_R):
-        program_blob = memory.read_bytes(p_o, p_z)
-
-    pvm_code = None
-    try:
-        pvm_code = PVMCode.from_jam_bytes(JamBytes(program_blob))
-    except Exception as e:
-        pass
-
-    n = next((key for key in range(63) if key not in m_e.inner_pvm_lookup), 63)
-
-    if len(m_e.inner_pvm_lookup) >= 63:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    handle, pc = map(int, registers[7:9])
+    invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    if len(m_e.inner_pvm_lookup) >= MAX_INNER_MACHINES:
         invocation_output.registers[7] = HostCallResult.FULL.value
         return
 
-    if program_blob is None:
-        logger and logger.hc_log("MACHINE PANIC", "")
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.panic)
-    elif pvm_code is None or not pvm_code.is_valid(i):
-        logger and logger.hc_log("MACHINE HUH", "")
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
+    code = m_e.compiled_modules.get(handle)
+    if code is None:
+        invocation_output.registers[7] = HostCallResult.WHO.value
+    elif not code.is_valid(pc):
         invocation_output.registers[7] = HostCallResult.HUH.value
     else:
-        invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-        invocation_output.registers[7] = n
-        m_e.inner_pvm_lookup[n] = IntegratedPVM(
-            code=pvm_code,
+        machine_id = next(index for index in range(MAX_INNER_MACHINES) if index not in m_e.inner_pvm_lookup)
+        m_e.inner_pvm_lookup[machine_id] = IntegratedPVM(
+            code=code,
             memory=type(memory)(),
-            program_counter=i
+            program_counter=pc,
+            module_handle=handle,
         )
-        logger and logger.hc_log("MACHINE OK", f"idx={n} pc={i}")
+        invocation_output.registers[7] = machine_id
 
 
 @hostcall(gas_cost_by_size(377, (336, 10)))
@@ -395,24 +433,26 @@ def hc_expunge(
         memory: PVMMemory,
         m_e: RefineInvocationContext,
         invocation_output: InvocationMutationOutput,
-        logger: PVMLogger):
+        logger: PVMLogger | None,
+) -> None:
+    """GP-0.8.1-section:B.5.2 (Ω_X) | Remove the handle given in register 8.
+
+    Mode 0 in register 7 deletes an inner machine and returns its final
+    instruction counter in register 7. Mode 1 removes a compiled module
+    from the available modules and returns ``OK``. Existing instances keep
+    the module's code and reserve its handle until they are removed.
+    A missing handle returns ``WHO`` and an unknown mode returns ``HUH``.
     """
-    Delete an inner PVM instance, freeing any associated resources.
-    vm_handle: The handle of the PVM to delete.
-    Returns the inner PVM's final instruction counter value on success or Err if the operation failed.
-    --------------------------
-    Verwijderd een inner PVM
-    """
-    logger and logger.hc_regs(f"EXPUNGE", "refine")
+    logger and logger.hc_regs('EXPUNGE', 'refine')
 
     invocation_output.exit_condition = ExitCondition(reason=ExitReason.resume)
-
-    n = registers[7]
-
-    if n not in m_e.inner_pvm_lookup:
-        logger and logger.hc_log("EXPUNGE WHO", "")
-        invocation_output.registers[7] = HostCallResult.WHO.value
+    mode, handle = map(int, registers[7:9])
+    if mode == 0:
+        machine = m_e.inner_pvm_lookup.pop(handle, None)
+        result = HostCallResult.WHO.value if machine is None else machine.program_counter
+    elif mode == 1:
+        module = m_e.compiled_modules.pop(handle, None)
+        result = HostCallResult.WHO.value if module is None else HostCallResult.OK.value
     else:
-        invocation_output.registers[7] = m_e.inner_pvm_lookup[n].program_counter
-        del m_e.inner_pvm_lookup[n]
-        logger and logger.hc_log("EXPUNGE OK", invocation_output.registers[7])
+        result = HostCallResult.HUH.value
+    invocation_output.registers[7] = result

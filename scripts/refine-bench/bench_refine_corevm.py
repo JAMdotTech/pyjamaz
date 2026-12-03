@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -18,6 +19,7 @@ import re
 SEED = "0x" + ("00" * 32)
 DEFAULT_BUILDER = "./corevm-builder"
 DEFAULT_SERVICE = "c36351c2"
+LEGACY_CHECKPOINT_SHA256 = "533f84d098643881752d97aa1b216ab128f9675c0db06ad425583453ece46e03"
 LOG_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 REPORT_RE = re.compile(r"(?:Created work-report 0x|work_report_created .* report=0x)([0-9a-fA-F.]+)")
@@ -503,7 +505,7 @@ def main() -> None:
     script_repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description="Benchmark Python refine with the DOOM corevm builder workload.")
     parser.add_argument("--repo", type=Path, default=script_repo)
-    parser.add_argument("--trace", type=Path, default=script_repo / "rustyjamaz" / "data" / "traces" / "doom-clean.bin")
+    parser.add_argument("--trace", type=Path, required=True, help="GP 0.8.1 checkpoint with a provisioned Doom CoreVM")
     parser.add_argument("--builder", default=DEFAULT_BUILDER)
     parser.add_argument("--service", default=DEFAULT_SERVICE)
     parser.add_argument("--seed", default=SEED)
@@ -538,6 +540,11 @@ def main() -> None:
 
     repo = args.repo.resolve()
     args.trace = args.trace.resolve()
+    if not args.trace.is_file():
+        parser.error(f"Checkpoint not found: {args.trace}")
+    with args.trace.open("rb") as checkpoint:
+        if hashlib.file_digest(checkpoint, "sha256").hexdigest() == LEGACY_CHECKPOINT_SHA256:
+            parser.error("The bundled doom-clean.bin is a GP 0.8.0 checkpoint. Supply a GP 0.8.1 checkpoint.")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = args.out_dir / args.stage
     stage_dir.mkdir(parents=True, exist_ok=True)

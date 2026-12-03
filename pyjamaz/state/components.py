@@ -6,7 +6,7 @@ from copy import deepcopy, copy
 from threading import Lock
 from typing import List, Union, Optional, Set, Dict
 
-from bandersnatch_vrfs import RingContext, ietf_vrf_verify
+from bandersnatch_vrfs import RingContext, thin_vrf_verify
 from ed25519_zebra import ed_verify
 
 import pyjamaz.graypaper_constants as gp_const
@@ -38,7 +38,7 @@ from pyjamaz.models.context import AppContext, BlockContext
 from pyjamaz.exceptions import StateTransitionError, BlockValidationError, StateKeyNoResult
 from pyjamaz.models.block import EpochMark, Header, TicketEnvelope, ExtrinsicDisputes, \
     Preimage, Assurance, Verdict, Judgement, Culprit, Fault, GuarantorAssignment, \
-    EpochMarkValidatorKeys
+    EpochMarkValidatorKeys, preimages_within_limits
 from pyjamaz.models.state import TimeslotState, EntropyState, ValidatorPoolState, SafroleState, \
     ValidatorQueueState, ValidatorArchiveState, AuthorizerQueuesState, AuthorizerPoolsState, RecentHistoryState, \
     AssurancesState, PrivilegedServicesState, DisputesState, ServicesState, StatisticsState, RecentBlock, \
@@ -172,7 +172,7 @@ class Entropy(StateComponent):
 
         DEBUG and logging.debug(f"Verifying entropy source signature: bs_key={format_hash(bytes(header.author_bandersnatch_key))} vrf_output={format_hash(self.block_context.seal_vrf_output)}")
         try:
-            return ietf_vrf_verify(
+            return thin_vrf_verify(
                 bytes(header.author_bandersnatch_key),
                 b"jam_entropy" + self.block_context.seal_vrf_output,
                 b'',
@@ -513,7 +513,7 @@ class Safrole(StateComponent):
 
         # GP-0.8.0-eq:6.36: every submitted ticket must survive accumulator truncation.
         if any(ticket not in self.post_state_safrole.ticket_accumulator for ticket in input_tickets):
-            raise StateTransitionError(SafroleErrorCode.ticket_not_retained)
+            raise StateTransitionError(SafroleErrorCode.useless_ticket)
 
         return SafroleOutput(
             post_state=self.post_state_safrole,
@@ -542,14 +542,14 @@ class Safrole(StateComponent):
 
     def check_offenders(self, validators: List[ValidatorData], offenders: List[bytes]):
         """
-        GP-0.8.0-eq:6.15
+        GP-0.8.1-eq:6.14,6.16 | Replace offenders with the null validator key.
         """
         checked_validators = []
         for v in validators:
             if v.ed25519 in offenders:
                 v = ValidatorData(
                     bandersnatch=bytes(32),
-                    ed25519=bytes(32),
+                    ed25519=b'\x02' + bytes(31),
                     bls=bytes(144),
                     metadata=bytes(128),
                 )
@@ -826,20 +826,13 @@ class Assurances(StateComponent):
         if not self.have_valid_validators(extrinsic_assurances, pre_state_validator_pool):
             raise StateTransitionError(AssurancesErrorCode.bad_validator_index)
 
-        if not self.are_assurances_sorted(extrinsic_assurances):
-            raise StateTransitionError(AssurancesErrorCode.not_sorted_or_unique_assurers)
-
-        if self.has_duplicated_validators(extrinsic_assurances):
+        if not self.are_assurances_sorted_unique(extrinsic_assurances):
             raise StateTransitionError(AssurancesErrorCode.not_sorted_or_unique_assurers)
 
         for assurance in extrinsic_assurances:
-
-            if assurance.anchor != header.parent:
-                raise StateTransitionError(AssurancesErrorCode.bad_attestation_parent)
-
             validator = pre_state_validator_pool.validators[assurance.validator_index]
 
-            if not self.has_valid_signature(assurance, validator):
+            if not self.has_valid_signature(assurance, validator, header.parent):
                 raise StateTransitionError(AssurancesErrorCode.bad_signature)
 
     @log_execution_time
@@ -932,30 +925,28 @@ class Assurances(StateComponent):
         )
 
     @staticmethod
-    def are_assurances_sorted(assurances: List[Assurance]) -> bool:
-        """
-        GP-0.8.0-eq:11.13 | Are assurances correctly sorted by validator index
+    def are_assurances_sorted_unique(assurances: List[Assurance]) -> bool:
+        """GP-0.8.1-eq:11.12 | Check the ordering and uniqueness of validator indices.
 
         Parameters
         ----------
-        assurances: List[Assurance]
+        assurances : List[Assurance]
+            Assurances in their extrinsic order.
 
         Returns
         -------
         bool
+            Whether the validator indices are strictly increasing.
         """
         return all(
-            assurances[i].validator_index <= assurances[i + 1].validator_index for i in range(len(assurances) - 1)
+            left.validator_index < right.validator_index
+            for left, right in zip(assurances, assurances[1:])
         )
 
     @staticmethod
-    def has_duplicated_validators(assurances: List[Assurance]) -> bool:
-        validator_indexes = [a.validator_index for a in assurances]
-        return len(validator_indexes) != len(set(validator_indexes))
-
-    @staticmethod
-    def has_valid_signature(assurance: Assurance, validator: ValidatorData) -> bool:
-        data = b"jam_available" + blake2b_256_hash(assurance.anchor + assurance.bitfield_bytes)
+    def has_valid_signature(assurance: Assurance, validator: ValidatorData, parent_hash: bytes) -> bool:
+        """GP-0.8.1-eq:11.13 | Verify the assurance over the candidate's parent and core bitfield."""
+        data = Assurance.signing_payload(parent_hash, assurance.bitfield)
         return ed_verify(bytes(assurance.signature), data, validator.ed25519)
 
     def validate_guarantees(
@@ -1040,9 +1031,9 @@ class Assurances(StateComponent):
 
 
         for context in context_items:
-            # GP-0.8.0-eq:11.37 | Check for expired lookup anchors
+            # GP-0.8.1-eq:11.37 | Check for expired lookup anchors.
             if context.lookup_anchor_slot < header.timeslot - gp_const.MAXIMUM_AGE_LOOKUP_ANCHOR:
-                raise StateTransitionError(GuaranteeErrorCode.anchor_not_recent)
+                raise StateTransitionError(GuaranteeErrorCode.lookup_anchor_not_recent)
 
             # GP-0.8.0-eq:11.38 | The lookup anchor must identify a retained
             # ancestor header at exactly the declared slot (if enabled).
@@ -1266,10 +1257,9 @@ class Assurances(StateComponent):
         -------
 
         """
-        # GP-0.8.0-eq:B.1 / GP-0.8.0-eq:A.48 cap consumed authorization gas at GI; 14.13 copies it
-        # into the report. Exactly the supplied budget is permitted.
+        # GP-0.8.1-eq:11.33: exactly the supplied authorization gas budget is permitted.
         if work_report.auth_gas_used > gp_const.GAS_INVOKE:
-            raise StateTransitionError(GuaranteeErrorCode.authorizer_gas_too_high)
+            raise StateTransitionError(GuaranteeErrorCode.auth_gas_too_high)
 
         total_gas = 0
 
@@ -1295,7 +1285,11 @@ class Assurances(StateComponent):
 
     @staticmethod
     def check_refinement_load(work_report: WorkReport) -> None:
-        """Validate per-report refinement-load bounds from GP-0.8.0-eq:14.5 through GP-0.8.0-eq:14.10."""
+        """GP-0.8.1-eq:11.33 | Check the aggregate Refine gas, item counts, and input footprint.
+
+        The report provides the import and extrinsic sizes. Those contributions
+        give a lower bound on the work-package input footprint in (14.6)–(14.8).
+        """
         # Counts describe work-item manifests even when refinement failed.
         loads = [result.refine_load for result in work_report.results]
         gas_used = sum(load.gas_used for load in loads)
@@ -1307,31 +1301,31 @@ class Assurances(StateComponent):
         # Equation 14.6 also includes nonnegative payload/token/config bytes
         # absent from the report, so this is a necessary footprint bound.
         footprint = imports * gp_const.IMPORT_SEGMENT_FOOTPRINT + extrinsic_size
-        # GP-0.8.0-eq:14.9 with PR #563's inclusive limits; GP-0.8.0-eq:B.5 /
-        # GP-0.8.0-eq:A.48 bound each invocation's consumption by its budget.
         if (gas_used > gp_const.GAS_REFINE
                 or imports > gp_const.MAXIMUM_NUMBER_IMPORTS_WORK_PACKAGE
                 or exports > gp_const.MAXIMUM_NUMBER_EXPORTS_WORK_PACKAGE
                 or extrinsic_count > gp_const.MAXIMUM_NUMBER_EXTRINSICS_WORK_PACKAGE
-                or footprint > gp_const.MAXIMUM_SIZE_WORK_PACKAGE):
+                or footprint > gp_const.MAXIMUM_WORK_PACKAGE_INPUT_SIZE):
             raise StateTransitionError(GuaranteeErrorCode.refine_load_too_high)
 
 
 
     @staticmethod
     def check_bundle_length(work_report: WorkReport) -> None:
-        """Validate the derived serialized-bundle bound from GP-0.8.0-eq:14.16 / GP-0.8.0-eq:14.18."""
+        """GP-0.8.1-eq:11.33,14.9 | Check the declared encoded auditable-bundle size."""
         if work_report.package_spec.length > gp_const.MAXIMUM_SIZE_AUDITABLE_BUNDLE:
-            raise StateTransitionError(GuaranteeErrorCode.bundle_length_too_high)
+            raise StateTransitionError(GuaranteeErrorCode.bundle_too_big)
 
     @staticmethod
     def check_export_count(work_report: WorkReport) -> None:
-        """GP-0.8.0-eq:14.10 / GP-0.8.0-eq:14.13 / GP-0.8.0-eq:14.18: availability counts all digest exports."""
-        # Failed results retain their manifest count: report construction
-        # supplies that many zero segments under GP-0.8.0-eq:14.13.
+        """GP-0.8.1-eq:11.33 | Match the availability export count to the sum of all digest counts.
+
+        Failed results retain their declared count because Refine supplies that
+        many zero segments under (14.14).
+        """
         exports = sum(result.refine_load.exports for result in work_report.results)
         if work_report.package_spec.exports_count != exports:
-            raise StateTransitionError(GuaranteeErrorCode.exports_count_mismatch)
+            raise StateTransitionError(GuaranteeErrorCode.bad_exports_count)
 
     @staticmethod
     def work_packages_exists_in_pipeline(
@@ -1957,9 +1951,9 @@ class Statistics(StateComponent):
         post_state.vals_current[header.author_index].pre_images += len(extrinsic_preimages)
         post_state.vals_current[header.author_index].pre_images_size += sum([len(p.blob) for p in extrinsic_preimages])
 
-        for reporter in self.block_context.reporters:
-            val_index = self.retrieve_validator_index(reporter, post_state_validator_pool)
-            if val_index is not None:
+        reporters = set(self.block_context.reporters or ())
+        for val_index, validator in enumerate(post_state_validator_pool.validators):
+            if validator.ed25519 in reporters:
                 post_state.vals_current[val_index].guarantees += 1
 
         incoming_work_reports = [g.report for g in extrinsic_guarantees]
@@ -2008,14 +2002,6 @@ class Statistics(StateComponent):
             post_state=post_state
         )
 
-    @staticmethod
-    def retrieve_validator_index(ed25519_key: bytes, post_validator_pool: ValidatorPoolState) -> Optional[int]:
-        for validator_index, validator_data in enumerate(post_validator_pool.validators):
-            if validator_data.ed25519 == ed25519_key:
-                return validator_index
-        return None
-
-
     def retrieve_state(self) -> StatisticsState:
         value = self.retrieve()
         return StatisticsState.from_jam_bytes(JamBytes(value))
@@ -2042,7 +2028,10 @@ class Services(StateComponent):
         -------
 
         """
-        if len(extrinsic_preimages) > 0:
+        if not preimages_within_limits(extrinsic_preimages):
+            raise StateTransitionError(ServicesErrorCode.preimages_too_big)
+
+        if extrinsic_preimages:
             if not self.are_preimages_unique(extrinsic_preimages):
                 raise StateTransitionError(ServicesErrorCode.preimages_not_sorted_unique)
 
@@ -2272,7 +2261,7 @@ class Services(StateComponent):
             post_state_entropy: EntropyState
     ) -> FullAccumulationOutput:
         """
-        GP-0.8.0-eq:12.17 ∆+ | full sequential accumulation function
+        GP-0.8.1-eq:12.18 (∆+) | Full sequential accumulation function.
 
         Parameters
         ----------
@@ -2303,7 +2292,15 @@ class Services(StateComponent):
                 i -= 1
                 break
 
-        n = len(deferred_transfers) + i + len(auto_accumulate_services)
+        # GP 0.8.1 (12.17). A round cannot process a junior's transfer
+        # alongside an invocation by its supervisor.
+        reports = work_reports[:i]
+        active_services = set(auto_accumulate_services)
+        active_services.update(result.service_id for report in reports for result in report.results)
+        ready, later = self._partition_deferred_transfers(
+            accumulation_state.services, deferred_transfers, active_services,
+        )
+        n = len(ready) + i + len(auto_accumulate_services)
 
         if n == 0:
             return FullAccumulationOutput(
@@ -2315,8 +2312,8 @@ class Services(StateComponent):
 
         output = await self.parallel_accumulation(
             accumulation_state=accumulation_state,
-            deferred_transfers=deferred_transfers,
-            work_reports=work_reports[:i],
+            deferred_transfers=ready,
+            work_reports=reports,
             auto_accumulate_services=auto_accumulate_services,
             post_state_timeslot=post_state_timeslot,
             post_state_entropy=post_state_entropy
@@ -2330,7 +2327,7 @@ class Services(StateComponent):
 
         second_output = await self.full_sequential_accumulation(
             gas_limit=next_gas_limit,
-            deferred_transfers=output.deferred_transfers,
+            deferred_transfers=later + output.deferred_transfers,
             work_reports=work_reports[i:],
             accumulation_state=output.accumulation_state,
             auto_accumulate_services={},
@@ -2349,11 +2346,43 @@ class Services(StateComponent):
 
         return FullAccumulationOutput(
             nr_work_results_accumulated=i + second_output.nr_work_results_accumulated,
-            post_accumulation_state=accumulation_state,
+            post_accumulation_state=second_output.post_accumulation_state,
             accumulation_commitment=output.accumulation_commitment,
             accumulation_gas_utilized=output.accumulation_gas_utilized,
-            processed_transfers=list(deferred_transfers) + second_output.processed_transfers,
+            processed_transfers=ready + second_output.processed_transfers,
         )
+
+    @staticmethod
+    def _partition_deferred_transfers(
+            services: ServicesState, transfers: List[DeferredTransfer], active_services: Set[int],
+    ) -> tuple[list[DeferredTransfer], list[DeferredTransfer]]:
+        """GP-0.8.1-eq:12.17 | Split transfers into those ready this round and those deferred.
+
+        Each list retains input order. A junior and its effective supervisor
+        cannot both execute in a round that credits the junior.
+        """
+        ready, later = [], []
+        receivers = set()
+        supervisors = set()
+        for transfer in transfers:
+            receiver = transfer.receiver
+            try:
+                account = services.retrieve_service_account(receiver)
+            except StateKeyNoResult:
+                # A transfer to an ejected account is processed without a credit.
+                ready.append(transfer)
+                continue
+
+            supervisor = services.effective_supervisor(receiver, account)
+            if receiver in supervisors or (supervisor != receiver and (
+                    supervisor in active_services or supervisor in receivers)):
+                later.append(transfer)
+            else:
+                ready.append(transfer)
+                receivers.add(receiver)
+                if supervisor != receiver:
+                    supervisors.add(supervisor)
+        return ready, later
 
     async def parallel_accumulation(
             self,
@@ -2449,11 +2478,25 @@ class Services(StateComponent):
 
         deferred_transfers = []
 
-        pending_changes = self._merge_accumulation_service_changes(accumulation_state.services, outputs)
+        services = accumulation_state.services
+        by_service = dict(outputs)
+        accepted = {}
+        for service_id, output in outputs:
+            if service_id in output.modified_accounts:
+                account = services.retrieve_service_account(service_id)
+                supervisor = services.effective_supervisor(service_id, account)
+                supervisor_output = by_service.get(supervisor)
+                if (supervisor != service_id and supervisor_output is not None
+                        and service_id in supervisor_output.modified_accounts):
+                    continue
+            accepted[service_id] = output
+        pending_changes = self._merge_accumulation_service_changes(services, accepted)
 
         for service_id, output in outputs:
             # Update gas usage (u)
             accumulation_gas_utilized[service_id] = output.gas_used
+            if service_id not in accepted:
+                continue
 
             # Update transfers (t')
             deferred_transfers += output.deferred_transfers
@@ -2471,16 +2514,16 @@ class Services(StateComponent):
 
             # Process assigners (a')
             for c in range(CORE_COUNT):
-                if service_id == accumulation_state.privileged_services.assigners[c]:
+                if service_id == pre_state_assigners[c]:
                     accumulation_state.privileged_services.assigners[c] = \
                     output.state_context.privileged_services.assigners[c]
 
             # Process delegator (v')
-            if service_id == accumulation_state.privileged_services.delegator:
+            if service_id == pre_state_delegator:
                 accumulation_state.privileged_services.delegator = output.state_context.privileged_services.delegator  # v'
 
             # Process registrar (r')
-            if service_id == accumulation_state.privileged_services.registrar:
+            if service_id == pre_state_registrar:
                 accumulation_state.privileged_services.registrar = output.state_context.privileged_services.registrar  # r'
 
             # Process validator queue (i')
@@ -2494,9 +2537,7 @@ class Services(StateComponent):
                         output.state_context.authorizer_queues.authorizer_queues[c]
                     )
 
-        # GP 0.8.0: commit (d union n) minus m as one merge. Retain the
-        # deletion markers for later reads and detached-state materialization.
-        services = accumulation_state.services
+        # Commit the selected versions together. Tombstones also cover detached state.
         services.pending_changes = pending_changes
         for s_id, service_account in pending_changes.service_accounts.items():
             if service_account is None:
@@ -2589,53 +2630,57 @@ class Services(StateComponent):
         )
 
     @staticmethod
-    def _merge_accumulation_service_changes(services: ServicesState, outputs) -> PendingChanges:
-        """Select own/new account changes, then let round-wide deletions win.
+    def _merge_accumulation_service_changes(
+            services: ServicesState, accepted: dict[int, PvmAccumulateOutput],
+    ) -> PendingChanges:
+        """GP-0.8.1-eq:12.19 | Select one accepted writer per account in an accumulation round.
 
-        GP 0.8.0 section 12.2 defines n from each invocation's own account
-        and accounts absent at the start of this round. A foreign account
-        ejected and recreated within one invocation is neither new nor
-        finally absent: its prior account and all its maps survive.
+        For an account present at the start of the round, use its own accepted
+        changes if it modified itself. Otherwise use its effective supervisor's
+        changes if the supervisor modified it. For a new account, use the
+        invocation that created it and reject conflicting creations of its ID.
+
+        The selected writer supplies the account record and its storage,
+        preimages, and request histories, including any deletion markers.
         """
         map_names = ("storage_items", "preimages", "preimages_availability")
         candidates = set()
-        for _, output in outputs:
+        for output in accepted.values():
             pending = output.state_context.services.pending_changes
+            candidates.update(output.modified_accounts)
             candidates.update(pending.service_accounts)
-            for name in map_names:
-                candidates.update(key[0] for key in getattr(pending, name))
+        existing = set()
+        writers = {}
+        for service_id in candidates:
+            try:
+                account = services.retrieve_service_account(service_id)
+            except StateKeyNoResult:
+                continue
+            existing.add(service_id)
+            own = accepted.get(service_id)
+            writer = (service_id if own is not None and service_id in own.modified_accounts
+                      else services.effective_supervisor(service_id, account))
+            output = accepted.get(writer)
+            if output is not None and service_id in output.modified_accounts:
+                writers[service_id] = writer
 
-        # The detached dictionary may be incomplete; consult backing storage
-        # before any output is committed, including for later-round creations.
-        existing = {s_id for s_id in candidates if services.service_exists(s_id)}
-        deleted = {
-            s_id for _, output in outputs
-            for s_id, account in output.state_context.services.pending_changes.service_accounts.items()
-            if s_id in existing and account is None
-        }
         merged = PendingChanges()
-        new_writers = {}
-        for writer, output in outputs:
+        for writer, output in accepted.items():
             pending = output.state_context.services.pending_changes
             for s_id, account in pending.service_accounts.items():
-                if account is None or s_id in deleted or (s_id in existing and s_id != writer):
-                    continue
                 if s_id not in existing:
-                    if s_id in new_writers and new_writers[s_id] != writer:
+                    if account is None:
+                        continue
+                    if s_id in writers and writers[s_id] != writer:
                         raise BlockValidationError("Conflicting new service account IDs during accumulation")
-                    new_writers[s_id] = writer
-                merged.service_accounts[s_id] = account
+                    writers[s_id] = writer
+                if writers.get(s_id) == writer:
+                    merged.service_accounts[s_id] = account
             for name in map_names:
                 target = getattr(merged, name)
                 for key, value in getattr(pending, name).items():
-                    if key[0] in deleted:
-                        target[key] = None
-                    elif (key[0] == writer and key[0] in existing) or (
-                        key[0] not in existing and pending.service_accounts.get(key[0]) is not None
-                    ):
+                    if writers.get(key[0]) == writer:
                         target[key] = value
-
-        merged.service_accounts.update({s_id: None for s_id in sorted(deleted)})
         return merged
 
     @staticmethod

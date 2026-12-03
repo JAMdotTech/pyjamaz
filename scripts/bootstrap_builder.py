@@ -1,13 +1,15 @@
 import asyncio
 import logging
 import os
+from secrets import token_bytes
 from typing import List
 
 from jamcodec.base import JamBytes
+from jamcodec.types import U16, VarInt64
 
 from pyjamaz.hashing import blake2b_256_hash
 from pyjamaz.logger import setup_logging
-from pyjamaz.models.builder import Instruction, ServiceRegistry
+from pyjamaz.models.builder import BOOTSTRAP_SERVICE_REGISTRY_KEY, CreateServiceInstruction, Instruction, ServiceRegistry
 from pyjamaz.models.common import RefinementContext, WorkPackage, WorkItem, WorkItemExtrinsic, Preimage
 from pyjamaz.rpc.ws_client import WebsocketClient
 
@@ -17,7 +19,7 @@ JAM_RPC_SERVER = os.getenv('JAM_RPC_SERVER', "ws://127.0.0.1:19800")
 async def get_service_registry(client) -> ServiceRegistry:
     best_block = await client.bestBlock()
     block_hash = best_block["header_hash"]
-    services_registry = await client.serviceValue(block_hash, 0, b'\x10service_registry')
+    services_registry = await client.serviceValue(block_hash, 0, BOOTSTRAP_SERVICE_REGISTRY_KEY)
 
     return ServiceRegistry.from_jam_bytes(JamBytes(services_registry))
 
@@ -32,10 +34,12 @@ async def create_empty_workpackage(client: WebsocketClient) -> WorkPackage:
 
     context = RefinementContext(
         anchor=block_hash,
+        anchor_slot=block_timeslot,
         state_root=state_root,
         beefy_root=beefy_root,
         lookup_anchor=block_hash,
         lookup_anchor_slot=block_timeslot,
+        lookup_anchor_state_root=state_root,
         prerequisites=[]
     )
 
@@ -50,16 +54,27 @@ async def create_empty_workpackage(client: WebsocketClient) -> WorkPackage:
 
     return work_package
 
-async def create_bootservice_workpackage(client: WebsocketClient, instruction: Instruction, extrinsic: List[bytes]) -> WorkPackage:
+async def create_bootservice_workpackage(
+        client: WebsocketClient, instruction: CreateServiceInstruction, extrinsic: List[bytes],
+) -> WorkPackage:
     work_package = await create_empty_workpackage(client)
+    service_account = await client.serviceData(work_package.context.anchor, 0)
+    if service_account is None:
+        raise RuntimeError("Bootstrap service is absent at the work package anchor")
+    # The bootstrap payload contains one instruction followed by a unique 32-byte salt.
+    payload = (
+        VarInt64.encode(1).to_bytes()
+        + Instruction(CreateService=instruction).to_jam_bytes().to_bytes()
+        + token_bytes(32)
+    )
     work_package.items.append(
             WorkItem(
                 accumulate_gas_limit=10000000,
-                code_hash=bytes.fromhex('34ce1e5be974e62476f62779abfa24a6236d0b98d8d691ee218adddf5b2176b4'),
+                code_hash=service_account.code_hash,
                 export_count=0,
                 extrinsic=[WorkItemExtrinsic.from_blob(e) for e in extrinsic],
                 import_segments=[],
-                payload=instruction.to_jam_bytes().to_bytes(),
+                payload=payload,
                 refine_gas_limit=1000000000,
                 service=0
             )
@@ -76,49 +91,21 @@ async def main():
             bootstrap_service_id = 0
             registration = "test123"
 
-            # Get Parameters
-            parameters = await client.parameters()
-
             # Write to a binary file
             with open("test_service.pvm", "rb") as f:
                 new_service_preimage = f.read()
 
             preimage = Preimage.extract(new_service_preimage)
 
-            solicit_instruction = Instruction.from_json({'Solicit': {'hash': '0xcbc63dc2acb86bd8967453ef98fd4f2be2f26d7337a0937958211c128a18b442', 'len': 2}})
-
-            create_instruction = Instruction.from_json(
-                {
-                    'CreateService': {
-                        'code_hash': blake2b_256_hash(new_service_preimage),
-                        'code_len': len(new_service_preimage),
-                        'endowment': 100000,
-                        'memo': '0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',
-                        'min_item_gas': 1000000,
-                        'min_memo_gas': 1000000,
-                        'registration': registration
-                    }
-                }
+            create_instruction = CreateServiceInstruction(
+                code_hash=blake2b_256_hash(new_service_preimage),
+                code_len=len(new_service_preimage),
+                endowment=100000,
+                memo=bytes(128),
+                min_item_gas=1000000,
+                min_memo_gas=1000000,
+                registration=registration.encode(),
             )
-
-            random_storage_instruction = Instruction.from_json(
-                {'RandomStorageRefine': {
-                    'seed': 3081892978,
-                    'nb_items': 6
-                }}
-            )
-
-            export_instruction = Instruction.from_json(
-                {'Export': {
-                    'data': [b'test'],
-                }}
-            )
-
-            zombify_instruction = Instruction.from_json({'Zombify': {'ejector': 0}})
-
-            eject_instruction = Instruction.from_json(
-                {'Eject': {'target': 0, 'code_hash': '0x6c63e601e26279872a93b9b443aa52ad1c26e795647f63c0b7e0abff0d3680da'}}
-                )
 
             extrinsic = [bytes(100), bytes(200), bytes(300)]
 
@@ -127,12 +114,17 @@ async def main():
             logging.info(f"Creating service '{preimage.program_name}'...")
             await client.submitWorkPackage(0, work_package, extrinsic)
 
-            new_service = await client.subscribeServiceValue(bootstrap_service_id,  b'created')
+            # Bootstrap storage variant 2 indexes instruction results by package and item.
+            result_key = b'\x02' + work_package.hash() + U16.encode(0).to_bytes()
+            new_service = await client.subscribeServiceValue(bootstrap_service_id, result_key)
             async for data in new_service:
                 logging.info("Waiting for new service ID ...")
                 if data:
-                    new_service_id = int.from_bytes(data, byteorder='little')
-                    logging.info(f'Service ID = {data[::-1].hex()} ({new_service_id})')
+                    # One result, Ok, ServiceId(u32).
+                    if len(data) != 7 or not data.startswith(b'\x01\x00\x01'):
+                        raise RuntimeError(f"Bootstrap service creation failed ({data.hex()})")
+                    new_service_id = int.from_bytes(data[3:], byteorder='little')
+                    logging.info('Created service %d', new_service_id)
                     break
 
             # Provide preimage
@@ -162,7 +154,7 @@ async def main():
                 )
             )
             logging.info('Submitting work package for new service...')
-            await client.submitWorkPackage(0, work_package, extrinsic)
+            await client.submitWorkPackage(0, work_package, [])
 
             last_value = await client.subscribeServiceValue(new_service_id, b'last')
             logging.info("Waiting for new last value ...")

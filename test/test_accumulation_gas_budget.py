@@ -2,9 +2,11 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from pyjamaz.exceptions import StateKeyNoResult
 from pyjamaz.models.common import DeferredTransfer
 from pyjamaz.models.context import AppContext, BlockContext
 from pyjamaz.models.state import BeefyCommitmentMap, EntropyState, ParallelAccumulationOutput, TimeslotState
@@ -12,7 +14,7 @@ from pyjamaz.state.components import Services
 
 
 def report(*gas_limits):
-    return SimpleNamespace(results=[SimpleNamespace(accumulate_gas=g) for g in gas_limits])
+    return SimpleNamespace(results=[SimpleNamespace(service_id=42, accumulate_gas=g) for g in gas_limits])
 
 
 def transfer(gas_limit, *, sender=1, receiver=2):
@@ -22,6 +24,8 @@ def transfer(gas_limit, *, sender=1, receiver=2):
 def accumulate(monkeypatch, reports, transfers, always, round_outputs):
     """Run real selection/recursion, stubbing only parallel execution results."""
     component = Services(BlockContext(), AppContext())
+    services = Mock()
+    services.retrieve_service_account.side_effect = StateKeyNoResult
     original = component.full_sequential_accumulation
     calls, budgets = [], []
 
@@ -46,7 +50,7 @@ def accumulate(monkeypatch, reports, transfers, always, round_outputs):
         gas_limit=100,
         deferred_transfers=transfers,
         work_reports=reports,
-        accumulation_state=object(),
+        accumulation_state=SimpleNamespace(services=services),
         auto_accumulate_services=always,
         post_state_timeslot=TimeslotState(1),
         post_state_entropy=EntropyState([bytes(32)] * 4),

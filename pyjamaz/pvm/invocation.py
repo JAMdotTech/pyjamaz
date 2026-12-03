@@ -195,7 +195,7 @@ class PVMInvocation:
                 ]:
                     return PvMHostCallOutput(
                         exit_condition=host_call_output.exit_condition,
-                        instruction_counter=0 if host_call_output.exit_condition.reason in (ExitReason.halt, ExitReason.panic) else int(self.pvm.pc),
+                        instruction_counter=int(self.pvm.pc),
                         gas_limit=host_call_output.gas_limit,
                         registers=host_call_output.registers,
                         memory=host_call_output.memory,
@@ -244,7 +244,7 @@ class PVMInvocation:
             output.exit_condition = ExitCondition(reason=ExitReason.panic)
 
         return PvmMarshallingOutput(
-            gas_used=gas_limit - max(output.gas_limit, 0),
+            gas_used=gas_limit - output.gas_limit,
             exit_condition=output.exit_condition,
             context=output.invocation_context
         )

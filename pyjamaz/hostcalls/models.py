@@ -23,6 +23,7 @@ class PvmAccumulateOutput:
     accumulation_output: Optional[bytes]
     gas_used: int
     preimages: List[typing.Tuple[int, bytes]]
+    modified_accounts: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -34,7 +35,7 @@ class PvmIsAuthorizedOutput:
 @dataclass
 class PvmRefineOutput:
     work_exec_result: WorkExecResult # r
-    export_segments: List[bytes]     # bold_e GP-0.8.0-eq:B.6 [blackboard_J]
+    export_segments: List[bytes]     # e in GP 0.8.1 Eq. B.6
     gas_used: int                    # u
 
 
@@ -51,6 +52,7 @@ class AccumulateContextItem:
     deferred_transfers: List[DeferredTransfer]  # t
     invocation_output: Optional[bytes]  # y
     preimages: List[typing.Tuple[int, bytes]]  # p
+    modified_accounts: set[int] = field(default_factory=set)  # w
 
 
 @dataclass
@@ -68,15 +70,15 @@ class AccumulateInvocationContext(InvocationContext):
             accumulation_state: AccumulationStateComponents,
             service_account_id: int,
             entropy: bytes,
-            timeslot: int
+            timeslot: int,
+            modified_accounts: Optional[set[int]] = None,
     ) -> 'AccumulateInvocationContext':
+        """GP-0.8.1-eq:B.10 (I) | Initialize the invocation and its checkpoint.
+
+        The first posterior entropy value and the posterior timeslot contribute
+        to the next service ID. Both contexts start with any account changes
+        already made for this invocation, such as incoming transfers.
         """
-                B.10 (I)
-
-                entropy: eta_0
-                timeslot: int post_state
-
-                """
         # Generate new unique service id
         check_payload = int.from_bytes(
             blake2b_256_hash(
@@ -98,7 +100,8 @@ class AccumulateInvocationContext(InvocationContext):
                 new_service_account_id=new_service_account_id,
                 deferred_transfers=[],
                 invocation_output=None,
-                preimages=[]
+                preimages=[],
+                modified_accounts=set(modified_accounts or ()),
             ),
             savepoint_context=AccumulateContextItem(
                 service_account_id=service_account_id,
@@ -106,7 +109,8 @@ class AccumulateInvocationContext(InvocationContext):
                 new_service_account_id=new_service_account_id,
                 deferred_transfers=[],
                 invocation_output=None,
-                preimages = []
+                preimages=[],
+                modified_accounts=set(modified_accounts or ()),
             ),
             timeslot=timeslot
         )
@@ -135,16 +139,19 @@ class RefinePvmArguments(Serializable):
 
 @dataclass
 class IntegratedPVM:
-    """
-    GP-0.8.0-eq:B.4 blackboard_I
-    """
-    code: PVMCode              # GP-0.8.0-eq:B.4 p
-    memory: PVMMemory            # GP-0.8.0-eq:B.4 bold_u
-    program_counter: int     # GP-0.8.0-eq:B.4
-    gas_paid: bool = False
+    """GP-0.8.1-eq:B.4 (I) | Inner PVM instance."""
+
+    code: PVMCode  # p
+    memory: PVMMemory  # u
+    program_counter: int  # i
+    module_handle: int  # h, reserved while an instance holds it
+    gas_paid: bool = False  # Whether the current basic block's gas was paid.
 
 
 @dataclass
 class RefineInvocationContext(InvocationContext):
-    inner_pvm_lookup: Dict[int, IntegratedPVM]   # GP-0.8.0-eq:B.6 bold_m
-    export_segments: List[bytes]                   # GP-0.8.0-eq:B.6 bold_e
+    """GP-0.8.1-eq:B.18 | The machine, module, and export collections."""
+
+    inner_pvm_lookup: Dict[int, IntegratedPVM]  # m
+    export_segments: List[bytes]  # e
+    compiled_modules: Dict[int, PVMCode] = field(default_factory=dict)  # c

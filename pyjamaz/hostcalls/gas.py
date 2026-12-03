@@ -16,7 +16,7 @@ GAS_QUERY_COST = 48
 
 
 def gas_cost_for_octets(rate, octets):
-    """B.17: G(rate, octets) = ceil(rate * octets / 1024).
+    """GP-0.8.1-eq:B.16 | Define G(rate, octets) = ceil(rate * octets / 1024).
 
     Round the gas amount up after multiplying by the requested octet count.
     Adding 1023 (1024 - 1) implements ceiling division with integer arithmetic.
@@ -25,7 +25,7 @@ def gas_cost_for_octets(rate, octets):
 
 
 def gas_cost_by_size(base, *terms):
-    """Build a base-plus-size charge using B.17 for each term separately.
+    """GP-0.8.1-eq:B.16 | Build a base-plus-size charge for each term.
 
     Each term is (gas per 1024 octets, register holding the requested length).
     Charge for requested lengths even if the hostcall later copies fewer bytes.
@@ -38,13 +38,13 @@ def gas_cost_by_item_count(base, rate, count_register):
 
     count_register identifies the register holding the requested item count.
 
-    B.7 / I.4.5: bless uses M_{B,c}=422 and M_{B,ℓ}=20 per item;
+    GP-0.8.1-section:B.5.3,I.4.5 | Bless uses M_{B,c}=422 and M_{B,ℓ}=20 per item.
     designate uses M_{D,c}=1100 and M_{D,ℓ}=302 per validator.
     """
     return lambda args: base + rate * int(args['registers'][count_register])
 
 
-# B.5 fetch (Ω_Y); values from I.4.5, page 78
+# GP 0.8.1 §B.5.1 fetch (Ω_Y), with values from §I.4.5.
 # Entry i is (M_{Y,i,c}, M_{Y,i,ℓ}): (base gas, gas per 1024 requested octets)
 FETCH_COSTS = (
     (390, 0),    # 0: protocol parameters
@@ -67,20 +67,20 @@ FETCH_COSTS = (
 
 
 def fetch_cost(args):
-    """B.5: M_{Y,c,c} + G(M_{Y,c,ℓ}, z), with selector c=r10 and size z=r9."""
+    """GP-0.8.1-section:B.5.1 | Define M_{Y,c,c} + G(M_{Y,c,ℓ}, z), with c=r10 and z=r9."""
     registers = args['registers']
     selector = int(registers[10])
-    # B.5 defines 16 selectors (0-15). I.4.5's fallback is M_{Y,∅,c}=80,
+    # B.5.1 defines 16 selectors (0-15). I.4.5's fallback is M_{Y,∅,c}=80,
     # M_{Y,∅,ℓ}=0 for a selector outside that range.
     base, rate = FETCH_COSTS[selector] if 0 <= selector < 16 else (80, 0)
     return base + gas_cost_for_octets(rate, registers[9])
 
 
 def pages_cost(args):
-    """B.6 pages (Ω_Z), page 61; constants in I.4.5, pages 78-79.
+    """GP-0.8.1-section:B.5.2,I.4.5 (Ω_Z) | Price pages.
 
-    r9 is the requested page count and r10 is the mode. Modes 0-2 clear
-    contents; modes 3-4 preserve contents while changing access permissions.
+    Register 9 is the requested page count and register 10 is the mode.
+    Modes 0–2 clear contents. Modes 3–4 preserve contents while changing access.
     """
     registers = args['registers']
     count, mode = int(registers[9]), int(registers[10])
@@ -98,15 +98,27 @@ def pages_cost(args):
 
 
 def invoke_cost(args):
-    """B.6 invoke (Ω_K), page 61: reserve M_K + g_R before running the child.
+    """GP-0.8.1-section:B.5.2 (Ω_K) | Reserve M_K + g_R for invoke.
 
-    I.4.5 sets M_K=968. The additional g_R is the child's requested gas budget;
-    hc_invoke refunds its unused portion after execution.
+    Section I.4.5 sets M_K=968. The additional g_R is the child's requested
+    gas budget. ``hc_invoke`` refunds its unused portion after execution.
 
     r8 points to a writable 112-byte frame: 8 bytes of little-endian gas,
     followed by 13 registers of 8 bytes each. If the frame is inaccessible,
-    B.6 sets the requested budget to zero; hc_invoke handles the invalid frame.
+    the requested budget is zero and ``hc_invoke`` handles the invalid frame.
     """
     memory, offset = args['memory'], int(args['registers'][8])
     requested = int.from_bytes(memory.read_bytes(offset, 8), 'little') if memory.is_accessible(offset, 112, MEM_W) else 0
     return 968 + requested
+
+
+def compile_cost(args) -> int:
+    """GP-0.8.1-section:B.5.2,I.4.5 (Ω_Γ) | Price compile.
+
+    Register 7 selects the rate for memory or a historical preimage.
+    Register 9 gives the requested length. An invalid mode pays the base cost.
+    """
+    registers = args['registers']
+    mode = int(registers[7])
+    rate = (264, 366)[mode] if mode in (0, 1) else 0
+    return 1862 + gas_cost_for_octets(rate, registers[9])

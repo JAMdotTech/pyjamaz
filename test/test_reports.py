@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import Optional
 
 from parameterized import parameterized
-import pytest
 
 import pyjamaz.graypaper_constants as gp_const
 from pyjamaz.hashing import blake2b_256_hash
@@ -67,20 +66,7 @@ class TestReports(unittest.TestCase):
 
     @parameterized.expand(get_test_vector_files(file_filter=''))
     def test_vector(self, name, test_file):
-        test_vector = self.load_test_vector_data(test_file)
-        inconsistent = any(
-            g['report']['package_spec']['exports_count'] !=
-            sum(result['refine_load']['exports'] for result in g['report']['results'])
-            for g in test_vector['input']['guarantees']
-        )
-        if 'ok' in test_vector['output'] and inconsistent:
-            # Assert the GP-derived rejection before reporting the unchanged
-            # upstream acceptance expectation as a known vector conflict.
-            test_vector['output'] = {'err': 'exports_count_mismatch'}
-            test_vector['post_state']['avail_assignments'] = test_vector['pre_state']['avail_assignments']
-            self.check_vector(name, test_vector)
-            pytest.xfail('Canonical vector accepts inconsistent export counts; GP-0.8.0-eq:14.10 / GP-0.8.0-eq:14.13 / GP-0.8.0-eq:14.18 require equality')
-        self.check_vector(name, test_vector)
+        self.check_vector(name, self.load_test_vector_data(test_file))
 
     def check_vector(self, name, test_vector, *, retain_ancestry=True):
 
@@ -122,23 +108,25 @@ class TestReports(unittest.TestCase):
         pre_services.pending_changes = PendingChanges()
 
         for s in test_vector["pre_state"]["accounts"]:
-            pre_services.store_service_account(s["id"], ServiceAccount.from_json({
-                "code_hash": bytes.fromhex(s["data"]["service"]["code_hash"][2:]),
-                "balance": s["data"]["service"]["balance"],
-                "gas_limit_accumulate": s["data"]["service"]["min_item_gas"],
-                "gas_limit_on_transfer": s["data"]["service"]["min_memo_gas"],
-                "footprint_storage_items": s["data"]["service"]["items"],
-                "footprint_storage_bytes": s["data"]["service"]["bytes"],
-                "threshold_balance": 0,
-                "storage_items": {},
-                "preimages": {},
-                "preimage_availability": {},
-                "deposit_offset": s["data"]["service"]["deposit_offset"],
-                "creation_slot": s["data"]["service"]["creation_slot"],
-                "last_accumulation_slot": s["data"]["service"]["last_accumulation_slot"],
-                "parent_service": s["data"]["service"]["parent_service"]
-
-            }))
+            info = s["data"]["service"]
+            pre_services.store_service_account(s["id"], ServiceAccount(
+                code_hash=bytes.fromhex(info["code_hash"][2:]),
+                supervisor=info["supervisor"],
+                supervisor_creation_slot=info["supervisor_creation_slot"],
+                balance=info["balance"],
+                supervisor_balance=info["supervisor_balance"],
+                gas_limit_accumulate=info["min_item_gas"],
+                gas_limit_on_transfer=info["min_memo_gas"],
+                footprint_storage_items=info["items"],
+                footprint_storage_bytes=info["bytes"],
+                storage_items={},
+                preimages={},
+                preimage_availability={},
+                deposit_offset=info["deposit_offset"],
+                creation_slot=info["creation_slot"],
+                last_accumulation_slot=info["last_accumulation_slot"],
+                parent_service=info["parent_service"],
+            ))
 
 
 
@@ -290,7 +278,7 @@ class TestReports(unittest.TestCase):
     def test_authorization_gas_limit(self, name, gas_amounts, rejected):
         vector = self.authorization_gas_vector(gas_amounts)
         if rejected:
-            vector['output'] = {'err': 'authorizer_gas_too_high'}
+            vector['output'] = {'err': 'auth_gas_too_high'}
             vector['post_state']['avail_assignments'] = vector['pre_state']['avail_assignments']
         self.check_vector(name, vector)
 
@@ -362,7 +350,7 @@ class TestReports(unittest.TestCase):
             guarantee['report']['package_spec']['length'] = length
         self.resign_guarantees(vector)
         if rejected:
-            vector['output'] = {'err': 'bundle_length_too_high'}
+            vector['output'] = {'err': 'bundle_too_big'}
             vector['post_state']['avail_assignments'] = vector['pre_state']['avail_assignments']
         self.check_vector('auditable bundle length', vector)
 
@@ -441,7 +429,7 @@ class TestReports(unittest.TestCase):
                 report['results'].append(digest)
         self.resign_guarantees(vector, align_export_counts=False)
         if rejected:
-            vector['output'] = {'err': 'exports_count_mismatch'}
+            vector['output'] = {'err': 'bad_exports_count'}
             vector['post_state']['avail_assignments'] = vector['pre_state']['avail_assignments']
         self.check_vector(name, vector)
 
@@ -455,7 +443,7 @@ class TestReports(unittest.TestCase):
         vector = self.load_test_vector_data('report_curr_rotation-1.json')
         lookup_slot = vector['input']['guarantees'][0]['report']['context']['lookup_anchor_slot']
         vector['input']['slot'] = lookup_slot + MAXIMUM_AGE_LOOKUP_ANCHOR + 1
-        vector['output'] = {'err': 'anchor_not_recent'}
+        vector['output'] = {'err': 'lookup_anchor_not_recent'}
         vector['post_state']['avail_assignments'] = vector['pre_state']['avail_assignments']
         override = self.app_context.skip_lookup_anchor_ancestry
         token = override.set(True)

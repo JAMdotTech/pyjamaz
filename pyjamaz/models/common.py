@@ -72,26 +72,30 @@ class ValidatorData(Serializable):
 @dataclass
 class RefinementContext(Serializable):
     """
-    GP-0.8.0-eq:11.4 (blackboard_C) | A refinement context describes the context of the chain at the point that the
+    GP-0.8.1-eq:11.4 (blackboard_C) | A refinement context describes the context of the chain at the point that the
     report's corresponding work-package was evaluated.
 
     Attributes
     ----------
     anchor: H256
-        GP-0.8.0-eq:11.4 (a) | The anchor header_hash.
+        GP-0.8.1-eq:11.4 (a) | The anchor header hash.
+    anchor_slot: U32
+        GP-0.8.1-eq:11.4 (n) | The anchor header's timeslot.
     state_root: H256
-        GP-0.8.0-eq:11.4 (s) | The anchor header's block associated posterior state-root.
+        GP-0.8.1-eq:11.4 (s) | The anchor block's posterior state root.
     beefy_root: H256
-        GP-0.8.0-eq:11.4 (b) | The anchor header's block associated posterior beefy-root.
+        GP-0.8.1-eq:11.4 (b) | The anchor block's posterior BEEFY root.
     lookup_anchor: H256
-        GP-0.8.0-eq:11.4 (l) | The lookup-anchor header_hash.
+        GP-0.8.1-eq:11.4 (l) | The lookup-anchor header hash.
     lookup_anchor_slot: U32
-        GP-0.8.0-eq:11.4 (t) | The lookup-anchor header's associated timeslot.
+        GP-0.8.1-eq:11.4 (t) | The lookup-anchor header's timeslot.
+    lookup_anchor_state_root: H256
+        GP-0.8.1-eq:11.4 (r) | The lookup-anchor block's posterior state root.
     prerequisites: Vec(H256)
-        GP-0.8.0-eq:11.4 (bold_p) | An optional prerequisite work-package.
+        GP-0.8.1-eq:11.4 (bold_p) | Hashes of prerequisite work-packages.
     """
     anchor: bytes = field(metadata={'codec': H256})
-    # GP-0.8.0-eq:C.26: the anchor slot is committed before its roots.
+    # GP-0.8.1-eq:C.27: the anchor slot is committed before its roots.
     anchor_slot: int = field(metadata={'codec': U32}, default=0, kw_only=True)
     state_root: bytes = field(metadata={'codec': H256})
     beefy_root: bytes = field(metadata={'codec': H256})
@@ -281,30 +285,31 @@ class WorkPackage(Serializable):
 
     def authorizer_hash(self) -> bytes:
         """
-        GP-0.8.0-eq:14.11: p_a = H(p_u ++ p_f).
+        GP-0.8.1-eq:14.12 | p_a = H(p_u ++ p_f).
         """
         return blake2b_256_hash(self.auth_code_hash + self.authorizer_config)
 
     @property
-    def authorization_metadata(self) -> str:
-        """
-        GP-0.8.0-eq:14.11 (bold_p_m) | Authorization metadata.
-        """
+    def authorization_metadata(self) -> str | None:
+        """Return the program name extracted from the authorizer's metadata, if available."""
         return getattr(self, '_authorization_metadata', None)
 
     @authorization_metadata.setter
-    def authorization_metadata(self, value: str) -> None:
+    def authorization_metadata(self, value: str | None) -> None:
         setattr(self, '_authorization_metadata', value)
 
     @property
-    def authorization_code(self) -> bytes:
-        """
-        GP-0.8.0-eq:14.11 (bold_p_u) | Authorization code.
-        """
+    def authorization_code(self) -> bytes | None:
+        """GP-0.8.1-eq:14.12 | Return the full authorization program blob from the historical lookup."""
         return getattr(self, '_authorization_code', None)
 
     def set_authorization_code(self, services_state: 'ServicesState') -> None:
-        # GP-0.8.0-eq:14.11: (metadata, code) = historical_lookup(host, lookup-slot, code-hash).
+        """GP-0.8.1-eq:14.12 | Load the authorizer code from the host service at the lookup-anchor slot.
+
+        The authorization code hash identifies the preimage.
+        GP-0.8.1-section:B.1 | Store the full blob for invocation and extract its
+        program name for diagnostics. A missing preimage clears both values.
+        """
         # A reused package must not retain code from another historical state.
         setattr(self, '_authorization_code', None)
         self.authorization_metadata = None
@@ -313,11 +318,9 @@ class WorkPackage(Serializable):
             timeslot=self.context.lookup_anchor_slot,
             preimage_hash=self.auth_code_hash
         )
-        if preimage_blob:
-            preimage = Preimage.extract(preimage_blob)
-
-            setattr(self, '_authorization_code', preimage.serialized_program)
-            self.authorization_metadata = preimage.program_name
+        if preimage_blob is not None:
+            self._authorization_code = preimage_blob
+            self.authorization_metadata = Preimage.extract(preimage_blob).program_name
 
     def add_work_item(self, work_item: WorkItem) -> None:
         # Check contraints
@@ -512,7 +515,7 @@ class WorkDigest(Serializable):
     @classmethod
     def from_work_item(cls, work_item: WorkItem, result: WorkExecResult, gas_used: int) -> "WorkDigest":
         """
-        GP-0.8.0-eq:14.10: C(w, result, gas_used) -> work digest.
+        GP-0.8.1-eq:14.11 | C(w, result, gas_used) -> work digest.
         """
         # Rename to WorkDigest
         return cls(
@@ -716,23 +719,26 @@ class AccumulationOperand(Serializable):
 @dataclass
 class DeferredTransfer(Serializable):
     """
-    GP-0.8.0-eq:12.14 (blackboard_X) | A single deferred transfer.
+    GP-0.8.1-eq:12.14 | A single deferred transfer.
 
     Attributes
     ----------
     sender: U32
-        GP-0.8.0-eq:12.14 (s) | Sender of a deferred transfer.
+        GP-0.8.1-eq:12.14 (s) | Sender of a deferred transfer.
     receiver: U32
-        GP-0.8.0-eq:12.14 (d) | Receiver of a deferred transfer (destination).
+        GP-0.8.1-eq:12.14 (d) | Receiver of a deferred transfer (destination).
+    to_supervisor_balance: Bool
+        GP-0.8.1-eq:12.14,C.36 (u) | Whether the receiver's protected balance is credited.
     amount: U64
-        GP-0.8.0-eq:12.14 (a) | Balance to be transferred (amount) of the deferred transfer.
+        GP-0.8.1-eq:12.14 (a) | Balance to be transferred (amount) of the deferred transfer.
     memo: Array(U8, SIZE_TRANSFER_MEMO)
-        GP-0.8.0-eq:12.14 (m) | Constant length memo blob of the deferred transfer.
+        GP-0.8.1-eq:12.14 (m) | Constant length memo blob of the deferred transfer.
     gas_limit: U64
-        GP-0.8.0-eq:12.14 (g) | Gas limit of the deferred transfer.
+        GP-0.8.1-eq:12.14 (g) | Gas limit of the deferred transfer.
     """
     sender: int = field(metadata={'codec': U32})
     receiver: int = field(metadata={'codec': U32})
+    to_supervisor_balance: bool = field(metadata={'codec': Bool()}, default=False, kw_only=True)
     amount: int = field(metadata={'codec': U64})
     memo: bytes = field(metadata={'codec': Array(U8, SIZE_TRANSFER_MEMO)})
     gas_limit: int = field(metadata={'codec': U64})

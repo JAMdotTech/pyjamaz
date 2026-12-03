@@ -7,7 +7,6 @@ REPO_DIR="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
 PYTHON="${PYTHON:-$REPO_DIR/.venv/bin/python}"
 BUILDER="${BUILDER:-$SCRIPT_DIR/corevm-builder}"
-TRACE="${TRACE:-$SCRIPT_DIR/doom-clean.bin}"
 STAGE="${STAGE:-current}"
 CHANGE="${CHANGE:-current worktree}"
 
@@ -21,14 +20,12 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$TRACE" ]]; then
-  echo "trace not found: $TRACE" >&2
-  exit 1
+if [[ -n "${TRACE:-}" ]]; then
+  set -- --trace "$TRACE" "$@"
 fi
 
 exec "$PYTHON" bench_refine_corevm.py \
   --repo "$REPO_DIR" \
-  --trace "$TRACE" \
   --python "$PYTHON" \
   --stage "$STAGE" \
   --change "$CHANGE" \

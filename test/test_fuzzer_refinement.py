@@ -18,7 +18,9 @@ from pyjamaz.exceptions import BlockValidationError
 from pyjamaz.fuzzer.v1.session import FuzzerSession
 from pyjamaz.fuzzer.v1.target import FuzzerTarget
 from pyjamaz.fuzzer.v1.types import FuzzerMessage, InitializeMessage, RefineBundle, WorkPackageBundle
+from pyjamaz.graypaper_constants import MAXIMUM_SIZE_IS_AUTH_CODE
 from pyjamaz.hashing import blake2b_256_hash as hash_blob
+from pyjamaz.hostcalls.invocation import pvm_invoke_is_authorized
 from pyjamaz.merkle import ConstantDepthMerkleTree, PatriciaMerkleTrie
 from pyjamaz.models.app import StateDump, Trace, TraceGenesis
 from pyjamaz.models.block import Block, Extrinsic, Header
@@ -209,6 +211,7 @@ def test_item_failures_are_reports_with_declared_zero_exports(target, refine_req
         vm.output.work_exec_result = WorkExecResult(ok=bytes(48 * 1024))
     else:
         vm.output.work_exec_result = WorkExecResult(**{failure: True})
+        vm.output.export_segments = []
 
     async def run():
         await initialize(target)
@@ -233,6 +236,19 @@ def test_authorization_failure_is_recoverable(target, refine_request, vm):
         assert (await target.msg_refine_bundle(FuzzerMessage(refine_bundle=refine_request))).work_report
 
     asyncio.run(run())
+
+
+def test_authorizer_code_size_includes_metadata(refine_request):
+    package = refine_request.bundle.work_package
+    code = PVMCode(0, 0, 1, [], bytes((Opcode.trap.value,)), [True]).to_jam_bytes().to_bytes()
+    preimage = Bytes.encode(bytes(MAXIMUM_SIZE_IS_AUTH_CODE)).to_bytes() + bytes(11) + len(code).to_bytes(4, 'little') + code
+    service_state = SimpleNamespace(historical_preimage_lookup=lambda **kwargs: preimage)
+
+    package.set_authorization_code(service_state)
+    output = pvm_invoke_is_authorized(package, refine_request.core_index)
+
+    assert output.work_exec_result.code_oversize
+    assert output.gas_used == 0
 
 
 @pytest.mark.parametrize('metadata', [b'', bytes(5), b'\xff'])
@@ -351,15 +367,16 @@ def test_paged_proof_encoding(count):
         assert not any(stream.get_remaining_bytes())
 
 
-def test_availability_matches_independent_per_segment_construction(refine_request):
-    # CC0 GP-0.8.0 tiny ec-3 vector from davxy/jam-test-vectors/erasure/tiny.
+@pytest.mark.parametrize('export_count', [0, 3])
+def test_availability_matches_independent_per_segment_construction(refine_request, export_count):
+    # CC0 ec-3 vector from the tiny GP 0.8.1 corpus.
     assert encode_shards(bytes.fromhex('615d17'), 3, 3) == [
         bytes.fromhex(s) for s in ('615d', '1700', '0000', '59d0', '0615', '756d')
     ]
     bundle = refine_request.bundle
     data = BundleData.from_parts(bundle.work_package, bundle.extrinsics, bundle.import_segments, bundle.justifications)
     encoded = data.assemble_bundle(bundle.work_package, refine_request.segment_root_lookup)
-    exports = [bytes([i]) * 4104 for i in range(3)]
+    exports = [bytes([i]) * 4104 for i in range(export_count)]
     originals = erasure_data_shards(6)
     shard_lists = [encode_shards(s, originals, 6 - originals) for s in exports + paged_proof_segments(exports)]
 
@@ -371,13 +388,14 @@ def test_availability_matches_independent_per_segment_construction(refine_reques
         split = (len(values) + 1) // 2
         return hash_blob(b'node' + node(values[:split]) + node(values[split:]))
 
-    rows = list(zip(*shard_lists))
+    rows = list(zip(*shard_lists)) if shard_lists else [()] * 6
     bundle_shards = encode_shards(encoded, originals, 6 - originals)
     expected = node([hash_blob(shard) + node(list(row)) for shard, row in zip(bundle_shards, rows)])
     spec = availability_spec(bundle.work_package.hash(), encoded, exports, 6)
     assert spec.erasure_root == expected
     assert spec.length == len(encoded)
     assert spec.hash == bundle.work_package.hash()
+    assert spec.exports_count == export_count
 
 
 def test_dynamic_erasure_dimensions(refine_request, monkeypatch):

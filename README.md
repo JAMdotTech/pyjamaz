@@ -1,5 +1,10 @@
 # pyJAMaz
-a Python implementation of the [JAM protocol](https://graypaper.com/).
+A Python implementation of the [JAM protocol](https://graypaper.com/).
+
+This branch targets Graypaper 0.8.1. Start it from a matching genesis or
+checkpoint in a fresh database. The default database directory is `db-gp0.8.1`.
+Use `v0.3.10-gp0.8.0` to replay GP 0.8.0 chains and traces.
+See the [GP 0.8.1 implementation report](docs/gp-0.8.1-upgrade.md).
 
 ## Install from source
 
@@ -17,7 +22,7 @@ imports in sessions where the peers did not both advertise ancestry support,
 as required by the conformance protocol. Lookup age and recent-anchor checks
 remain active. Ordinary block imports retain strict ancestry validation.
 Ancestry support remains unadvertised: v1 hash/slot hints alone do
-not supply the historical state-root commitments required by GP 0.8.0.
+not supply the historical state-root commitments required by GP 0.8.1.
 
 `traces <folder>` and `fuzzer traces <folder>` accept shortened conformance traces
 without `genesis.bin`. Both use the first record's header and posterior state as
@@ -63,27 +68,23 @@ Both target architectures must pass this check before an image is published.
 ## License
 https://github.com/JAMdotTech/pyjamaz/blob/main/LICENSE
 
-## Graypaper 0.8 PVM tests
+## Graypaper 0.8.1 PVM tests
 
-The default instruction suite uses the updated `graypaper-gas-3/pvm/programs`
-fixtures, copied unchanged into `test/fixtures/pvm/gas-cost`. The upstream
-`gas-tests` fixtures are in `test/fixtures/pvm/integration-tests` and check block
-costs for Doom, Pinky, and prime-sieve without executing those programs.
+The default instruction suite uses `test/fixtures/pvm/programs`.
 
 Run from the repository root with the project dependencies installed:
 
 ```bash
 python -m pytest test/test_pvm_instructions.py -q
-PVM_TEST_VECTORS=fixtures/pvm/integration-tests/ python -m pytest test/test_pvm_instructions.py -q
-python -m pytest test/test_graypaper_08.py test/test_pvm_gas_regressions.py test/test_pvm_memory.py test/test_cpython_mmap_memory.py test/test_hostcalls_general.py test/test_hostcalls_accumulate.py -q
+python -m pytest test/test_pvm_code_limits.py test/test_pvm_memory.py test/test_hostcalls_general.py test/test_hostcalls_accumulate.py -q
 ```
 
 Set `PVM_INTERPRETER` to `GRAYPAPER`, `CPYTHON`, `NUMBA_JIT`, or `NUMBA_AOT`
 (the default) to select a backend. Rebuild precompiled Numba caches when deploying
 this change; `NUMBA_CACHE_DIR` can select an empty directory for verification.
 
-This PVM uses the 0.8 opcode and hostcall numbering, `grow_heap`, and the hostcall
-gas schedule in Appendix I.4.5. Programs built against the earlier ABI must be
-rebuilt. The interpreter's `pc` retains the stopping instruction for diagnostics
-and the supplied vector format; host invocation results and saved inner-VM state
-return zero for a final halt or panic, as specified by Appendix A.1.
+The PVM uses the GP 0.8.1 host-call ABI, including `compile` and `supervisor`,
+and the gas schedule in Appendix I.4.5. Rebuild guest programs that use the
+earlier host-call numbering or argument layouts. The interpreter exposes the
+stopping instruction for diagnostics. Terminal VM results reset the program
+counter and gas-paid flag as specified in Appendix A.1.

@@ -332,7 +332,7 @@ def disassemble(gas_model: 'GasModel', pc: int) -> str:
             # Operation: reg[r_d] = reg[r_a] op reg[r_b]
             r_d = 0
             if pc + 2 < len(gas_model.sim_code):
-                r_d = min(12, gas_model.sim_code[pc + 2])
+                r_d = min(12, gas_model.sim_code[pc + 2] & 15)
             sym = OP_SYMBOLS.get(op_name, op_name)
             return f"{reg_name(r_d)} = {reg_name(r_a)} {sym} {reg_name(r_b)}"
 

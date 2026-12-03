@@ -30,6 +30,7 @@ from pyjamaz.pvm.constants import ExitCondition, ExitReason, MEM_R, MEM_W
 from pyjamaz.pvm.invocation import InvocationMutationOutput
 from pyjamaz.models.state import ServiceAccount, ServicesState, PrivilegedServicesState, AccumulationStateComponents, AuthorizerQueuesState, ValidatorQueueState
 from pyjamaz.exceptions import StateKeyNoResult
+from pyjamaz.graypaper_constants import CORE_COUNT
 from pyjamaz.hostcalls.models import AccumulateInvocationContext, AccumulateContextItem
 
 
@@ -96,7 +97,11 @@ def create_mock_service_account(
         footprint_storage_bytes=0,
         footprint_storage_items=0,
         storage_items=None,
-        preimages=None
+        preimages=None,
+        supervisor=2**32 - 1,
+        supervisor_creation_slot=0,
+        supervisor_balance=0,
+        creation_slot=0,
 ):
     service_account = Mock(spec=ServiceAccount)
     service_account.code_hash = code_hash or b'\x00' * 32
@@ -106,6 +111,10 @@ def create_mock_service_account(
     service_account.gas_limit_on_transfer = gas_limit_on_transfer
     service_account.footprint_storage_bytes = footprint_storage_bytes
     service_account.footprint_storage_items = footprint_storage_items
+    service_account.supervisor = supervisor
+    service_account.supervisor_creation_slot = supervisor_creation_slot
+    service_account.supervisor_balance = supervisor_balance
+    service_account.creation_slot = creation_slot
     service_account.storage_items = storage_items or {}
     service_account.preimages = preimages or {}
 
@@ -113,6 +122,8 @@ def create_mock_service_account(
     service_account.update_footprint_remove_storage_item = Mock()
     service_account.update_footprint_update_storage_item = Mock()
     service_account.update_footprint_add_preimage = Mock()
+    service_account.update_footprint_remove_preimage = Mock()
+    service_account.can_cover_footprint = lambda: ServiceAccount.can_cover_footprint(service_account)
 
     return service_account
 
@@ -127,6 +138,7 @@ def create_mock_services_state(service_accounts=None, storage_items=None, preima
         raise StateKeyNoResult(f"Service account {service_id} not found")
 
     services.retrieve_service_account = Mock(side_effect=retrieve_service_account)
+    services.effective_supervisor = lambda service_id, account: ServicesState.effective_supervisor(services, service_id, account)
 
     storage_items_dict = storage_items or {}
     def retrieve_storage_item(service_account_id, storage_item_hash):
@@ -255,7 +267,11 @@ class TestHCAccumulate(unittest.TestCase):
                 gas_limit_accumulate=service_config.get("gas_limit_accumulate", 1000000),
                 gas_limit_on_transfer=service_config.get("gas_limit_on_transfer", 1000000),
                 footprint_storage_bytes=service_config.get("footprint_storage_bytes", 0),
-                footprint_storage_items=service_config.get("footprint_storage_items", 0)
+                footprint_storage_items=service_config.get("footprint_storage_items", 0),
+                supervisor=service_config.get("supervisor", 2**32 - 1),
+                supervisor_creation_slot=service_config.get("supervisor_creation_slot", 0),
+                supervisor_balance=service_config.get("supervisor_balance", 0),
+                creation_slot=service_config.get("creation_slot", 0),
             )
 
         # load preimage availability from test vector (if set)
@@ -270,28 +286,28 @@ class TestHCAccumulate(unittest.TestCase):
         # Setup privileged services from test vector if provided
         privileged_services_data = test_vector.get("context", {}).get("privileged_services", {})
         privileged_services = Mock(spec=PrivilegedServicesState)
-        privileged_services.manager = privileged_services_data.get("manager", None)
+        privileged_services.manager = privileged_services_data.get("manager", 0)
 
         # Handle assigners - it can be a partial array or sparse dict in test vector
-        privileged_services.assigners = [None] * 341  # Initialize array of 341 cores (CORE_COUNT)
+        privileged_services.assigners = [0] * CORE_COUNT
 
         # Check for sparse format first (dict with core indices as keys)
         if "assigners_sparse" in privileged_services_data:
             assigners_sparse = privileged_services_data["assigners_sparse"]
             for core_idx, assigner in assigners_sparse.items():
                 idx = int(core_idx)
-                if idx < 341:
+                if idx < CORE_COUNT:
                     privileged_services.assigners[idx] = assigner
         # Otherwise use dense array format
         elif "assigners" in privileged_services_data:
             assigners_from_test = privileged_services_data["assigners"]
             # Override specific cores from test vector
             for i, assigner in enumerate(assigners_from_test):
-                if i < 341:
+                if i < CORE_COUNT:
                     privileged_services.assigners[i] = assigner
 
-        privileged_services.delegator = privileged_services_data.get("delegator", None)
-        privileged_services.registrar = privileged_services_data.get("registrar", None)
+        privileged_services.delegator = privileged_services_data.get("delegator", 0)
+        privileged_services.registrar = privileged_services_data.get("registrar", 0)
         privileged_services.always_accumulators = privileged_services_data.get("always_accumulators", {})
 
         authorizer_queues = Mock(spec=AuthorizerQueuesState)
@@ -312,6 +328,7 @@ class TestHCAccumulate(unittest.TestCase):
         context_item.service_account_id = test_vector.get("context", {}).get("service_account_id", 1)
         context_item.new_service_account_id = test_vector.get("context", {}).get("new_service_account_id", 256)
         context_item.deferred_transfers = []
+        context_item.modified_accounts = set()
 
         preimages_data = test_vector.get("context", {}).get("preimages", [])
         preimages_hex = test_vector.get("context", {}).get("preimages_hex", False)

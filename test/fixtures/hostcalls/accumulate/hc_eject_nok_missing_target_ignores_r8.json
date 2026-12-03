@@ -1,6 +1,6 @@
 {
   "hostcall": "hc_eject",
-  "description": "Tests eject failure when target's code hash doesnt match caller, return WHO",
+  "description": "Eject reports WHO for a missing target even when r8 points outside memory.",
   "initial-registers": [
     0,
     0,
@@ -10,7 +10,7 @@
     0,
     0,
     99,
-    131072,
+    999999,
     0,
     0,
     0
@@ -22,26 +22,13 @@
       "is-writable": false
     }
   ],
-  "initial-memory": [
-    {
-      "address": 131072,
-      "contents": [
-        171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171,
-        171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171
-      ]
-    }
-  ],
+  "initial-memory": [],
   "context": {
     "service_account_id": 42,
     "services": {
       "42": {
         "code_hash": "1122334455667788990011223344556677889900112233445566778899001122",
         "balance": 1000000
-      },
-      "99": {
-        "code_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-        "balance": 50000,
-        "footprint_storage_items": 2
       }
     }
   },
@@ -54,7 +41,7 @@
     0,
     0,
     18446744073709551612,
-    131072,
+    999999,
     0,
     0,
     0

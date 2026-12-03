@@ -70,10 +70,10 @@ def test_repeated_queries_match_dispatch_at_gas_boundaries(remaining):
         assert native.invocation_mutator.calls == []
         assert actual.registers[7] == remaining - 96
     elif remaining >= 0:
-        # Insufficient gas still reaches the decorator, including its negative result.
+        # Insufficient gas still reaches the decorator and drains the remaining gas.
         assert native.invocation_mutator.calls == [0]
         assert actual.exit_condition.reason == ExitReason.out_of_gas
-        assert actual.gas_limit < 0
+        assert actual.gas_limit == 0
 
 
 def test_maximum_unsigned_gas_and_other_hostcalls():

@@ -19,7 +19,7 @@ from pyjamaz.pvm.invocation import InvocationContext
 from pyjamaz.settings import DEBUG
 
 from pyjamaz.state.base import StorageMap, state_key_constructor_service_account, state_key_constructor_preimage, \
-    state_key_constructor_storage_item, state_key_constructor_preimage_availability
+    state_key_constructor_storage_item, state_key_constructor_preimage_availability, PREIMAGE_LENGTH_BOUND
 from pyjamaz.state.storage import StateStorage
 from pyjamaz.storage import StorageEngine
 
@@ -331,18 +331,24 @@ class PreimageAvailabilityMap(StorageMap):
 @dataclass
 class ServiceAccount(Serializable):
     """
-    GP-0.8.0-eq:9.3 (blackboard_A) | A service account.
+    GP-0.8.1-eq:9.3 (blackboard_A) | A service account.
 
     Attributes
     ----------
     code_hash: H256
         GP-0.8.0-eq:9.3 (c) | Hash of the service account's code
+    supervisor: U32
+        GP-0.8.1-eq:9.11 (u) | Designated supervisor's service ID.
+    supervisor_creation_slot: U32
+        GP-0.8.1-eq:9.11 (d) | Creation slot that identifies the supervisor account.
     balance: U64
         GP-0.8.0-eq:9.3 (b) | Balance of a service account
+    supervisor_balance: U64
+        GP-0.8.1-eq:9.3 (x) | Protected balance under the effective supervisor's control.
     gas_limit_accumulate: U64
-        GP-0.8.0-eq:9.3 (g) | Minimum gas required to execute the Accumulate entry-point of the service account's code.
+        GP-0.8.1-eq:9.3 (g) | Minimum Accumulate gas required per work item.
     gas_limit_on_transfer: U64
-        GP-0.8.0-eq:9.3 (m) | DEPRECATED Minimum gas required to execute the On-Transfer entry-point of the service account's code.
+        GP-0.8.1-eq:9.3 (m) | Minimum Accumulate gas required per deferred transfer.
     footprint_storage_bytes: U64
         GP-0.8.0-eq:9.8 (o) | Storage footprint of the service account. The total number of bytes used in storage.
     footprint_storage_items: U32
@@ -350,14 +356,14 @@ class ServiceAccount(Serializable):
     threshold_balance: U64
         GP-0.8.0-eq:9.8 (t) | Minimum or threshold balance needed for the ServiceAccount in terms of its storage
         footprint.
-    deposit_offset: U32
-        GP-0.8.0-eq:9.3 (f) | Gratis deposit offset.
+    deposit_offset: U64
+        GP-0.8.1-eq:9.3 (f) | Gratis deposit offset.
     creation_slot: U32
         GP-0.8.0-eq:9.3 (r) | Timeslot when created
-    last_accumulation_slot: U64
-        GP-0.8.0-eq:9.3 (a) | Timeslot when last accumulated
-    parent_service: U64
-        GP-0.8.0-eq:9.3 (p) | Parent service.
+    last_accumulation_slot: U32
+        GP-0.8.1-eq:9.3 (a) | Timeslot when last accumulated
+    parent_service: U32
+        GP-0.8.1-eq:9.3 (p) | Parent service.
     storage_items: Dict(H256,Bytes)
         GP-0.8.0-eq:9.3 (bold_s) | Storage items dict. Provides storage item data for storage item hash.
     preimages: Dict(H256,Bytes)
@@ -367,9 +373,11 @@ class ServiceAccount(Serializable):
     """
     # Remark: Only the following field need to be serialized/deserialized
     code_hash: bytes = field(metadata={'codec': H256})
+    supervisor: int = field(metadata={'codec': U32}, default=2**32 - 1, kw_only=True)
+    supervisor_creation_slot: int = field(metadata={'codec': U32}, default=0, kw_only=True)
     balance: int = field(metadata={'codec': U64})
+    supervisor_balance: int = field(metadata={'codec': U64}, default=0, kw_only=True)
     gas_limit_accumulate: int = field(metadata={'codec': U64})
-    # TODO remove
     gas_limit_on_transfer: int = field(metadata={'codec': U64})
     footprint_storage_bytes: int = field(metadata={'codec': U64})
     deposit_offset: int = field(metadata={'codec': U64})
@@ -401,17 +409,23 @@ class ServiceAccount(Serializable):
         return result
 
     @property
-    def threshold_balance(self):
-        # GP-0.8.0-eq:9.8 (a_t)
+    def threshold_balance(self) -> int:
+        """GP-0.8.1-eq:9.8 | Return the minimum combined balance for the account's footprint."""
         return max(0,
             MINIMUM_BALANCE_SERVICE + MINIMUM_BALANCE_ITEM * self.footprint_storage_items +
             MINIMUM_BALANCE_OCTET * self.footprint_storage_bytes - self.deposit_offset
         )
 
+    def can_cover_footprint(self) -> bool:
+        """Check storage counter widths and whether both balances cover the deposit."""
+        return (0 <= self.footprint_storage_items < 2**32
+                and 0 <= self.footprint_storage_bytes < 2**64
+                and self.balance + self.supervisor_balance >= self.threshold_balance)
+
     @classmethod
     def from_serialized_bytes(cls, serialized_bytes: bytes) -> 'ServiceAccount':
         """
-        GP-0.8.0-eq:D.2 deserializes bytes into a ServiceAccount
+        GP-0.8.1-eq:D.2 | Decode the 105-byte, version-zero service account header.
 
         Parameters
         ----------
@@ -421,22 +435,23 @@ class ServiceAccount(Serializable):
         -------
         ServiceAccount
         """
-        version = serialized_bytes[0]
-
-        if version > 0:
-            raise ValueError(f'Unsupported service account version "{version}"')
+        if len(serialized_bytes) != 105 or serialized_bytes[0] != 0:
+            raise ValueError('Invalid GP 0.8.1 service account header')
 
         return ServiceAccount(
             code_hash=serialized_bytes[1:33],
-            balance=U64.decode(JamBytes(serialized_bytes[33:41])),
-            gas_limit_accumulate=U64.decode(JamBytes(serialized_bytes[41:49])),
-            gas_limit_on_transfer=U64.decode(JamBytes(serialized_bytes[49:57])),
-            footprint_storage_bytes=U64.decode(JamBytes(serialized_bytes[57:65])),
-            deposit_offset=U64.decode(JamBytes(serialized_bytes[65:73])),
-            footprint_storage_items=U32.decode(JamBytes(serialized_bytes[73:77])),
-            creation_slot=U32.decode(JamBytes(serialized_bytes[77:81])),
-            last_accumulation_slot=U32.decode(JamBytes(serialized_bytes[81:85])),
-            parent_service=U32.decode(JamBytes(serialized_bytes[85:89])),
+            supervisor=U32.decode(JamBytes(serialized_bytes[33:37])),
+            supervisor_creation_slot=U32.decode(JamBytes(serialized_bytes[37:41])),
+            balance=U64.decode(JamBytes(serialized_bytes[41:49])),
+            supervisor_balance=U64.decode(JamBytes(serialized_bytes[49:57])),
+            gas_limit_accumulate=U64.decode(JamBytes(serialized_bytes[57:65])),
+            gas_limit_on_transfer=U64.decode(JamBytes(serialized_bytes[65:73])),
+            footprint_storage_bytes=U64.decode(JamBytes(serialized_bytes[73:81])),
+            deposit_offset=U64.decode(JamBytes(serialized_bytes[81:89])),
+            footprint_storage_items=U32.decode(JamBytes(serialized_bytes[89:93])),
+            creation_slot=U32.decode(JamBytes(serialized_bytes[93:97])),
+            last_accumulation_slot=U32.decode(JamBytes(serialized_bytes[97:101])),
+            parent_service=U32.decode(JamBytes(serialized_bytes[101:105])),
             storage_items={},
             preimages={},
             preimage_availability={},
@@ -444,7 +459,7 @@ class ServiceAccount(Serializable):
 
     def to_serialized_bytes(self) -> bytes:
         """
-        GP-0.8.0-eq:D.2 Serialize a ServiceAccount to bytes.
+        GP-0.8.1-eq:D.2 | Serialize the version-zero account header.
 
         Returns
         -------
@@ -452,7 +467,10 @@ class ServiceAccount(Serializable):
         """
         serialized_bytes = b'\x00'  # Version
         serialized_bytes += self.code_hash
+        serialized_bytes += U32.encode(self.supervisor).to_bytes()
+        serialized_bytes += U32.encode(self.supervisor_creation_slot).to_bytes()
         serialized_bytes += U64.encode(self.balance).to_bytes()
+        serialized_bytes += U64.encode(self.supervisor_balance).to_bytes()
         serialized_bytes += U64.encode(self.gas_limit_accumulate).to_bytes()
         serialized_bytes += U64.encode(self.gas_limit_on_transfer).to_bytes()
         serialized_bytes += U64.encode(self.footprint_storage_bytes).to_bytes()
@@ -468,6 +486,9 @@ class ServiceAccount(Serializable):
         self.footprint_storage_bytes = service_account.footprint_storage_bytes
         self.footprint_storage_items = service_account.footprint_storage_items
         self.balance = service_account.balance
+        self.supervisor = service_account.supervisor
+        self.supervisor_creation_slot = service_account.supervisor_creation_slot
+        self.supervisor_balance = service_account.supervisor_balance
         self.code_hash = service_account.code_hash
         self.gas_limit_accumulate = service_account.gas_limit_accumulate
         self.gas_limit_on_transfer = service_account.gas_limit_on_transfer
@@ -602,6 +623,22 @@ class ServicesState(State, Serializable):
         except StateKeyNoResult:
             return False
 
+    def effective_supervisor(self, service_id: int, account: ServiceAccount) -> int:
+        """GP-0.8.1-eq:9.11 | Resolve the supervisor by service ID and creation slot.
+
+        A service supervises itself when the designated account is absent or
+        has been replaced by another account at the same ID.
+        """
+        if account.supervisor != service_id:
+            try:
+                supervisor = self.retrieve_service_account(account.supervisor)
+            except StateKeyNoResult:
+                pass
+            else:
+                if supervisor.creation_slot == account.supervisor_creation_slot:
+                    return account.supervisor
+        return service_id
+
     def retrieve_service_account(
             self,
             service_account_id: int,
@@ -609,7 +646,7 @@ class ServicesState(State, Serializable):
     ) -> ServiceAccount:
 
         # Sanity checks
-        if service_account_id >= 2**32:
+        if not 0 <= service_account_id < 2**32:
             raise StateKeyNoResult(f'Service account not found for ID {service_account_id}')
 
         service_account = None
@@ -848,10 +885,15 @@ class ServicesState(State, Serializable):
     def retrieve_preimage_availability(
             self, service_account_id: int, preimage_hash: bytes, preimage_length: int
     ) -> List[int]:
+        """Return the stored timeslot history for a preimage request.
+
+        An empty history means the request is awaiting a preimage.
+        A missing request or invalid service ID or length raises `StateKeyNoResult`.
+        """
 
         preimage_availability = None
 
-        if service_account_id < 2**32 and preimage_length < 2**32:
+        if 0 <= service_account_id < 2**32 and 0 <= preimage_length < PREIMAGE_LENGTH_BOUND:
 
             if (service_account_id, preimage_hash, preimage_length) in self.pending_changes.preimages_availability:
                 preimage_availability = self.pending_changes.preimages_availability[(service_account_id, preimage_hash, preimage_length)]
@@ -1134,29 +1176,32 @@ class DisputesState(State, Serializable):
 @dataclass
 class ActivityRecord(Serializable):
     """
-    GP-0.8.0-eq:13.2 (π_V,π_L) | A set of cumulative metrics for a single validator in a single epochs.
+    GP-0.8.1-eq:13.2 (π_V,π_L) | Cumulative metrics for one validator in one epoch.
+
+    GP-0.8.1-eq:D.2 | The codec encodes the six counters as compact natural numbers.
 
     Attributes
     ----------
-    blocks: U32
-        GP-0.8.0-eq:13.2 (b) | The number of blocks produced by the validator.
-    tickets: U32
-        GP-0.8.0-eq:13.2 (t) | The number of tickets introduced by the validator.
-    pre_images: U32
-        GP-0.8.0-eq:13.2 (p) | The number of preimages introduced by the validator.
-    pre_images_size: U32
-        GP-0.8.0-eq:13.2 (d) | The number of total number of bytes across all preimages introduced by the validator.
-    guarantees: U32
-        GP-0.8.0-eq:13.2 (g) | The number of reports guaranteed by the validator.
-    assurances: U32
-        GP-0.8.0-eq:13.2 (a) | The number of availability assurances made by the validator.
+    blocks: VarInt64
+        GP-0.8.1-eq:13.2 (b) | The number of blocks produced by the validator.
+    tickets: VarInt64
+        GP-0.8.1-eq:13.2 (t) | The number of tickets introduced by the validator.
+    pre_images: VarInt64
+        GP-0.8.1-eq:13.2 (p) | The number of preimages introduced by the validator.
+    pre_images_size: VarInt64
+        GP-0.8.1-eq:13.2,13.6 (d) | Total payload bytes of preimages introduced by the validator.
+    guarantees: VarInt64
+        GP-0.8.1-eq:13.2 (g) | The number of reports guaranteed by the validator.
+    assurances: VarInt64
+        GP-0.8.1-eq:13.2 (a) | The number of availability assurances made by the validator.
     """
-    blocks: int = field(metadata={'codec': U32})
-    tickets: int = field(metadata={'codec': U32})
-    pre_images: int = field(metadata={'codec': U32})
-    pre_images_size: int = field(metadata={'codec': U32})
-    guarantees: int = field(metadata={'codec': U32})
-    assurances: int = field(metadata={'codec': U32})
+    # GP-0.8.1-eq:D.2 C(13): all six activity counters are compact naturals.
+    blocks: int = field(metadata={'codec': VarInt64})
+    tickets: int = field(metadata={'codec': VarInt64})
+    pre_images: int = field(metadata={'codec': VarInt64})
+    pre_images_size: int = field(metadata={'codec': VarInt64})
+    guarantees: int = field(metadata={'codec': VarInt64})
+    assurances: int = field(metadata={'codec': VarInt64})
 
 
 @dataclass
@@ -1647,7 +1692,9 @@ class AccumulationStateComponents(Serializable):
 @dataclass
 class AccumulateContextItem:
     """
-    GP-0.8.0-eq:B.7 (blackboard_L) | Invocation Result Context
+    GP-0.8.1-eq:B.7 (blackboard_L) | Accumulation invocation result context.
+
+    `modified_accounts` records which service accounts this invocation wrote.
 
     TODO check service_account_id in state_context.services
     """
@@ -1657,6 +1704,7 @@ class AccumulateContextItem:
     deferred_transfers: List[DeferredTransfer]  # bold_t
     invocation_output: Optional[bytes]  # y
     preimages: List[Tuple[int, bytes]] # bold_p
+    modified_accounts: set[int] = field(default_factory=set)
 
 
 @dataclass

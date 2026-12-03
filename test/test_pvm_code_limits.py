@@ -1,21 +1,26 @@
+from unittest.mock import Mock
+
 import pytest
 
 from jamcodec.base import JamBytes
 from jamcodec.types import VarInt64
 
-from pyjamaz.hostcalls.constants import HostCallResult
+from pyjamaz.hostcalls.constants import HostCallResult, InnerPVMResult
+from pyjamaz.hostcalls.general import hc_not_found
 from pyjamaz.hostcalls.models import RefineInvocationContext
-from pyjamaz.hostcalls.refine import hc_machine
-from pyjamaz.pvm import types as pvm_types
-from pyjamaz.pvm.constants import ExitCondition, ExitReason
+from pyjamaz.hostcalls.refine import hc_compile, hc_expunge, hc_invoke, hc_machine
+from pyjamaz.models.state import ServicesState
+from pyjamaz.pvm import PVMInterpreter, PVMMemory, types as pvm_types
+from pyjamaz.pvm.constants import ExitCondition, ExitReason, Opcode
+from pyjamaz.pvm.gas_model import instruction_registers
 from pyjamaz.pvm.invocation import InvocationMutationOutput
 from pyjamaz.pvm.types import PVMCode, PVMProgram
 
 
-def code_header(jump_table_entries=0, code_length=1):
+def code_header(jump_table_entries=0, code_length=1, entry_width=1):
     return (
         VarInt64.encode(jump_table_entries).to_bytes()
-        + b"\x01"
+        + bytes((entry_width,))
         + VarInt64.encode(code_length).to_bytes()
     )
 
@@ -25,6 +30,7 @@ OVERSIZED_HEADERS = [
     pytest.param(code_header(jump_table_entries=2**24 + 1), "jump table", id="jump-table"),
     pytest.param(code_header(code_length=2**64 - 1), "code length", id="u64-code"),
     pytest.param(code_header(jump_table_entries=2**64 - 1), "jump table", id="u64-jump-table"),
+    pytest.param(code_header(entry_width=5), "entry width", id="jump-table-entry-width"),
 ]
 
 
@@ -72,38 +78,115 @@ def test_standard_program_rejects_oversized_code_before_memory_initialization(mo
     monkeypatch.setattr(pvm_types, "Array", fail_payload)
     monkeypatch.setattr(PVMProgram, "init_memory", fail_payload)
     # Empty ROM/heap/stack followed by the independently sized code blob.
-    program = bytes(11) + len(header).to_bytes(4, "little") + header
+    program = bytes(12) + len(header).to_bytes(4, "little") + header
     assert PVMProgram.from_serialized_bytes(program, b"", "oversized") is None
 
 
 @pytest.mark.parametrize("header,error", OVERSIZED_HEADERS)
-def test_machine_rejects_oversized_code_without_creating_vm(monkeypatch, header, error):
+def test_compile_rejects_oversized_code_without_creating_module(monkeypatch, header, error):
     memory = PVMProgram.init_memory(b"", header, b"", 0, 0)
-    registers = [0] * 13
-    registers[7] = memory.heap_base
-    registers[8] = len(header)
-    output = InvocationMutationOutput(ExitCondition(ExitReason.resume), 10000, registers.copy(), memory)
     context = RefineInvocationContext(inner_pvm_lookup={}, export_segments=[])
     monkeypatch.setattr(pvm_types, "Array", fail_payload)
 
-    hc_machine(registers, memory, context, output, None)
+    output = call(hc_compile, memory, context, [0, memory.heap_base, len(header)], None, 0, 0)
 
     assert output.exit_condition.reason == ExitReason.resume
     assert output.registers[7] == HostCallResult.HUH.value
-    assert context.inner_pvm_lookup == {}
+    assert context.compiled_modules == {}
 
 
-def test_machine_accepts_small_program():
+def call(host_fn, memory, context, inputs, *host_args, gas=10_000):
+    registers = [0] * 13
+    registers[7:7 + len(inputs)] = inputs
+    output = InvocationMutationOutput(ExitCondition(ExitReason.resume), gas, registers.copy(), memory)
+    host_fn(registers, memory, context, *host_args, output, None)
+    return output
+
+
+def test_expunge_reserves_compiled_handle_until_its_machine_is_removed():
+    blob = code_header() + b"\x00\x01"
+    memory = PVMProgram.init_memory(b"", blob + (100).to_bytes(8, 'little') + bytes(104), b"", 0, 0)
+    context = RefineInvocationContext(inner_pvm_lookup={}, export_segments=[])
+    compile_inputs = [0, memory.heap_base, len(blob)]
+
+    assert call(hc_compile, memory, context, compile_inputs, None, 0, 0).registers[7] == 0
+    output = call(hc_machine, memory, context, [0, 0])
+    assert output.registers[7] == 0
+    assert output.gas_limit == 10_000 - 1862
+    assert call(hc_expunge, memory, context, [1, 0]).registers[7] == HostCallResult.OK.value
+    assert call(hc_machine, memory, context, [0, 0]).registers[7] == HostCallResult.WHO.value
+
+    assert call(hc_compile, memory, context, compile_inputs, None, 0, 0).registers[7] == 1
+    output = call(hc_invoke, memory, context, [0, memory.heap_base + len(blob)])
+    assert output.registers[7] == InnerPVMResult.PANIC.value
+    assert context.inner_pvm_lookup[0].gas_paid is False
+    assert call(hc_expunge, memory, context, [0, 0]).registers[7] == 0
+    assert call(hc_compile, memory, context, compile_inputs, None, 0, 0).registers[7] == 0
+
+
+def test_compile_from_historical_preimage_and_requested_length_gas_cost():
+    blob = code_header() + b"\x00\x01"
+    preimage_hash = b"\x01" * 32
+    memory = PVMProgram.init_memory(b"", preimage_hash, b"", 0, 0)
+    context = RefineInvocationContext(inner_pvm_lookup={}, export_segments=[])
+    services = Mock(spec=ServicesState)
+    services.service_exists.return_value = True
+    services.historical_preimage_lookup.return_value = b"prefix" + blob
+    inputs = [1, memory.heap_base, 1024, len(b"prefix"), 2**64 - 1]
+
+    output = call(hc_compile, memory, context, inputs, services, 2, 3, gas=2227)
+    assert output.exit_condition.reason == ExitReason.out_of_gas
+    assert output.gas_limit == 0
+    assert output.registers[7:12] == inputs
+    assert context.compiled_modules == {}
+    services.historical_preimage_lookup.assert_not_called()
+
+    output = call(hc_compile, memory, context, inputs, services, 2, 3, gas=2228)
+    assert output.registers[7] == 0
+    assert output.gas_limit == 0
+    assert context.compiled_modules[0].code == b"\x00"
+    services.historical_preimage_lookup.assert_called_once_with(2, 3, preimage_hash)
+
+
+def test_machine_and_compile_capacity_count_live_handles():
     blob = code_header() + b"\x00\x01"
     memory = PVMProgram.init_memory(b"", blob, b"", 0, 0)
-    registers = [0] * 13
-    registers[7] = memory.heap_base
-    registers[8] = len(blob)
-    output = InvocationMutationOutput(ExitCondition(ExitReason.resume), 10000, registers.copy(), memory)
     context = RefineInvocationContext(inner_pvm_lookup={}, export_segments=[])
+    compile_inputs = [0, memory.heap_base, len(blob)]
+    assert call(hc_compile, memory, context, compile_inputs, None, 0, 0).registers[7] == 0
+    code = context.compiled_modules[0]
 
-    hc_machine(registers, memory, context, output, None)
+    for machine_id in range(63):
+        assert call(hc_machine, memory, context, [0, 0]).registers[7] == machine_id
+    assert call(hc_machine, memory, context, [0, 0]).registers[7] == HostCallResult.FULL.value
 
-    assert output.exit_condition.reason == ExitReason.resume
-    assert output.registers[7] == 0
-    assert context.inner_pvm_lookup[0].code.code == b"\x00"
+    assert call(hc_expunge, memory, context, [1, 0]).registers[7] == HostCallResult.OK.value
+    context.compiled_modules.update((handle, code) for handle in range(1, 128))
+    output = call(hc_compile, memory, context, compile_inputs, None, 0, 0)
+    assert output.registers[7] == HostCallResult.FULL.value
+    assert call(hc_expunge, memory, context, [1, 127]).registers[7] == HostCallResult.OK.value
+    assert call(hc_compile, memory, context, compile_inputs, None, 0, 0).registers[7] == 127
+
+
+def test_three_register_operand_masks_upper_nibble_and_panic_clears_gas_paid():
+    instructions = bytes((Opcode.add_64.value, 0x21, 0x93, Opcode.trap.value))
+    code = PVMCode(0, 0, len(instructions), [], list(instructions), [True, False, False, True])
+    interpreter = PVMInterpreter(PVMProgram(code, list(range(13)), PVMMemory()))
+    interpreter.reg[1] = 20
+    interpreter.invoke(0, 100)
+
+    assert instruction_registers(instructions, 0) == (1 << 1 | 1 << 2, 1 << 3)
+    assert interpreter.reg[3] == 22
+    assert interpreter.reg[12] == 12
+    assert interpreter.get_exit_condition().reason == ExitReason.panic
+    assert interpreter.gas_paid is False
+
+
+def test_unknown_hostcall_sets_what_even_when_gas_is_insufficient():
+    output = InvocationMutationOutput(ExitCondition(ExitReason.resume), 999, list(range(13)), None)
+
+    hc_not_found(output, None)
+
+    assert output.exit_condition.reason == ExitReason.out_of_gas
+    assert output.gas_limit == 0
+    assert output.registers == list(range(7)) + [HostCallResult.WHAT.value] + list(range(8, 13))

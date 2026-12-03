@@ -11,6 +11,7 @@ from pyjamaz.models.common import WorkPackage, WorkPackageStatus
 from pyjamaz.models.state import ServiceAccount
 from pyjamaz.rpc.interface import RPCMethods
 from pyjamaz.rpc.rpc import generate_req_id, RPCCallException, jsonapi_request
+from pyjamaz.settings import RPC_CLIENT_MAX_SIZE
 from pyjamaz.utils import base64_encode, base64_decode
 
 
@@ -23,7 +24,7 @@ class WebsocketClient(RPCMethods):
         self.subs = {}
 
     async def __aenter__(self):
-        self.ws = await websockets.connect(self.url, max_size=20 * 1024 * 1024)
+        self.ws = await websockets.connect(self.url, max_size=RPC_CLIENT_MAX_SIZE)
         self.listener_task = asyncio.create_task(self._listener())
         return self
 

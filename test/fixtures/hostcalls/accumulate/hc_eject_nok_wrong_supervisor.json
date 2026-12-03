@@ -1,6 +1,6 @@
 {
   "hostcall": "hc_eject",
-  "description": "Tests eject failure when preimage availability check with wrong length returns null, return HUH.",
+  "description": "Eject returns HUH when the caller is not the effective supervisor.",
   "initial-registers": [
     0,
     0,
@@ -33,20 +33,20 @@
   ],
   "context": {
     "service_account_id": 42,
-    "timeslot": 20000,
     "services": {
       "42": {
         "code_hash": "1122334455667788990011223344556677889900112233445566778899001122",
         "balance": 1000000
       },
       "99": {
-        "code_hash": "2a00000000000000000000000000000000000000000000000000000000000000",
+        "code_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "balance": 50000,
-        "footprint_storage_items": 2,
-        "footprint_storage_bytes": 200
+        "footprint_storage_items": 0,
+        "supervisor": 99,
+        "footprint_storage_bytes": 0
       }
     },
-    "preimage_availability": {}
+    "timeslot": 100
   },
   "expected-regs": [
     0,

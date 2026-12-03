@@ -1,8 +1,8 @@
 import os
 
 TEST_SUITE = 'tiny' # tiny, full or fuzz
-GP_VERSION = '0.8.0'
-APP_VERSION = '0.3.10'
+GP_VERSION = '0.8.1'
+APP_VERSION = '0.4.0'
 
 
 def _apply_jam_fuzz_spec_override():
@@ -20,6 +20,8 @@ def _apply_jam_fuzz_spec_override():
 _apply_jam_fuzz_spec_override()
 
 FUZZER_VERSION = 1
+# Room for a maximum-size preimage extrinsic plus the rest of a full block.
+FUZZER_MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 FUZZER_FEATURE_FORK = True
 FUZZER_FEATURE_ANCESTRY = False
 FUZZER_FEATURE_REFINE = True
@@ -32,13 +34,6 @@ STORAGE_ENGINE = 'rocksdb' # memory | rocksdb | leveldb
 # GP relaxation flags
 SKIP_TIMESLOT_WALL_CLOCK_CHECK = False
 SKIP_VALIDATE_GUARANTEES = False
-# Opt in to the final v0.8.0 vectors' documented non-manager bless deviation.
-GP080_NON_MANAGER_BLESS_COMPAT = True
-# Final v0.8.0 vectors adopt GP #533's grow_heap pricing and OOG gas drain.
-# Set False to use the printed GP-0.8.0-eq:B.15 through GP-0.8.0-eq:B.16 gas rules instead.
-GP080_GROW_HEAP_OOG_COMPAT = True
-# Final v0.8.0 vectors adopt GP #538's zone-rounded stack reservation.
-GP080_GROW_HEAP_STACK_COMPAT = True
 
 DEBUG_PROGRAM_OVERRIDE = {}
 
@@ -59,7 +54,9 @@ PVM_MAX_HEAP_SIZE = 1_000_000*1000    #TODO: find out what it should be...
 # Options: GRAYPAPER, CPYTHON, NUMBA_JIT, NUMBA_AOT
 PVM_INTERPRETER = os.getenv("PVM_INTERPRETER", "NUMBA_AOT")
 
-RPC_SERVER_MAX_SIZE = 30 * 1024 * 1024
+# A 32 MiB block preimage can occupy about 42.7 MiB when base64-encoded.
+RPC_SERVER_MAX_SIZE = 48 * 1024 * 1024
+RPC_CLIENT_MAX_SIZE = 48 * 1024 * 1024
 
 GUARANTEE_SIGNATURE_WAIT_PERIOD = 2
 
