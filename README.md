@@ -14,8 +14,12 @@ pip install .
 
 ## Run fuzzer target
 ```bash
-pyjamaz fuzzer target --socket-path=/tmp/jam_target.sock
+JAM_FUZZ=1 JAM_FUZZ_SPEC=fuzz pyjamaz fuzzer target --socket-path=/tmp/jam_target.sock
 ```
+
+The upstream GP 0.8.1 fuzzer examples use the `fuzz` profile with 17 cores and
+51 genesis validators. Use a matching checkpoint and select `--spec fuzz` in
+minifuzz. [Fuzz protocol parameters](https://github.com/jam-conformance/jam-fuzzing/pull/237)
 
 The v1 target skips the historical lookup-anchor check (GP 11.38) only during
 imports in sessions where the peers did not both advertise ancestry support,
@@ -35,13 +39,16 @@ Local corpora with `genesis.bin` always retain strict ancestry validation.
 For `fuzzer traces`, the handshake determines the ancestry policy.
 
 ## Running fuzzer target using Docker
+
+```bash
 docker run -v /tmp:/tmp \
            -e JAM_FUZZ=1 \
-           -e JAM_FUZZ_SPEC=tiny \
+           -e JAM_FUZZ_SPEC=fuzz \
            -e JAM_FUZZ_DATA_PATH=/tmp/pyjamaz_data/ \
            -e JAM_FUZZ_SOCK_PATH=/tmp/jam_target.sock \
            -e JAM_FUZZ_LOG_LEVEL=info \
            jamdottech/pyjamaz:latest
+```
 
 ## Build and publish multi-arch Docker image
 ```bash
