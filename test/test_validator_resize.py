@@ -53,8 +53,10 @@ def test_guarantor_assignments_use_the_selected_validator_set(cross_epoch):
 @pytest.mark.parametrize("at_limit", [False, True])
 def test_safrole_attempt_boundary_uses_pending_set_in_both_paths(monkeypatch, threaded, at_limit):
     monkeypatch.setattr(components, "USE_THREAD_POOL_SAFROLE", threaded)
-    # Six pending validators allow four Tiny attempts or 200 Full attempts.
-    last_attempt, encoded_attempt = (3, b"\x03") if gp_const.EPOCH_TIMESLOTS == 12 else (199, b"\xc7")
+    pending = validators(6, 1)
+    # The last attempt is one less than the ceiling of two epochs per pending validator.
+    last_attempt = (2 * gp_const.EPOCH_TIMESLOTS - 1) // len(pending)
+    encoded_attempt = last_attempt.to_bytes(1, "little")
     attempt = last_attempt + int(at_limit)
     entropy = EntropyState([bytes([index]) * 32 for index in range(4)])
     proof_inputs = []
@@ -69,7 +71,6 @@ def test_safrole_attempt_boundary_uses_pending_set_in_both_paths(monkeypatch, th
         components, "jam_ring_context",
         lambda *_: SimpleNamespace(ring_vrf_verify=verify),
     )
-    pending = validators(6, 1)
     pre_state = SafroleState(
         validators=pending,
         ring_commitment=bytes(144),
