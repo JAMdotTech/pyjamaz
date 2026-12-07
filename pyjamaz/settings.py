@@ -2,7 +2,7 @@ import os
 
 TEST_SUITE = 'tiny' # tiny, full or fuzz
 GP_VERSION = '0.8.1'
-APP_VERSION = '0.4.1'
+APP_VERSION = '0.4.2'
 
 
 def _apply_jam_fuzz_spec_override():
