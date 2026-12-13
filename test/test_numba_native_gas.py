@@ -142,6 +142,15 @@ def test_raw_execution_and_logging_keep_the_host_boundary(logging):
     assert vm.reg[7] == 7
 
 
+@pytest.mark.parametrize("immediate, expected", [(0x7f, 0x7f), (0x80, (1 << 64) - 0x80)])
+def test_host_exit_preserves_unsigned_sign_extended_immediate(immediate, expected):
+    vm = PVMInterpreter(program([[Opcode.ecalli.value, immediate], [Opcode.trap.value]]))
+
+    vm.invoke(0, 1000)
+
+    assert vm.get_exit_condition() == ExitCondition(ExitReason.host_halt, expected)
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_marshalling_requires_explicit_opt_in(monkeypatch, native):
     pvm_program = program([[Opcode.ecalli.value, 0], [Opcode.trap.value]])
