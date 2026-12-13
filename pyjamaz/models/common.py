@@ -6,11 +6,15 @@ from typing import List, Dict
 import ipaddress
 
 from jamcodec.base import JamBytes
+from jamcodec.exceptions import RemainingScaleBytesNotEmptyException
 from jamcodec.mixins import Serializable
 from jamcodec.types import H256, Array, U8, U32, Bytes, Null, U64, Vec, U16, Map, VarInt64, String, Bool, H512
 
-from pyjamaz.exceptions import BlockValidationError
-from pyjamaz.graypaper_constants import MAXIMUM_NUMBER_EXTRINSICS_WORK_PACKAGE, SIZE_TRANSFER_MEMO, VALIDATOR_COUNT
+from pyjamaz.exceptions import BlockValidationError, ProcessWorkpackageError
+from pyjamaz.graypaper_constants import (
+    EC_SEGMENT_SIZE, MAXIMUM_NUMBER_EXPORTS_WORK_PACKAGE, MAXIMUM_NUMBER_EXTRINSICS_WORK_PACKAGE,
+    MAXIMUM_SIZE_AUDITABLE_BUNDLE, SIZE_TRANSFER_MEMO, VALIDATOR_COUNT,
+)
 from pyjamaz.hashing import blake2b_256_hash
 # from pyjamaz.models.block import Credential, Guarantee
 from pyjamaz.pvm.constants import ExitCondition, ExitReason
@@ -331,12 +335,71 @@ class WorkPackage(Serializable):
 
 @dataclass
 class WorkPackageBundle(Serializable):
+    """GP-0.8.1-eq:14.17 (B) | A work package and its auditable data.
+
+    Each justification_data entry contains the concatenated hashes of one
+    import segment's Merkle proof.
+    """
+
     work_package: WorkPackage = field(metadata={'codec': WorkPackage.to_codec_def()})
     extrinsic_data: List[bytes] = field(metadata={'codec': Vec(Bytes)})
     imported_segments: List[bytes] = field(metadata={'codec': Vec(Bytes)})
     justification_data: List[bytes] = field(metadata={'codec': Vec(Bytes)})
 
-    # TODO custom from/to JAM bytes
+    @property
+    def justifications(self) -> List[List[bytes]]:
+        """GP-0.8.1-eq:14.16 (J_l) | Split each import justification into hashes."""
+        hash_size = H256.byte_count
+        return [
+            [proof[offset:offset + hash_size] for offset in range(0, len(proof), hash_size)]
+            for proof in self.justification_data
+        ]
+
+    def to_bytes(self) -> bytes:
+        """GP-0.8.1-eq:14.17 (B) | Encode the auditable work-package bundle."""
+        parts = [
+            self.work_package.to_jam_bytes().to_bytes(),
+            *self.extrinsic_data,
+            *self.imported_segments,
+        ]
+        for proof in self.justification_data:
+            length, remainder = divmod(len(proof), H256.byte_count)
+            if remainder:
+                raise ValueError("import justification contains an incomplete hash")
+            parts.extend((VarInt64.encode(length).to_bytes(), proof))
+        return b''.join(parts)
+
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> "WorkPackageBundle":
+        """GP-0.8.1-eq:14.17 (B) | Decode the auditable work-package bundle.
+
+        The work-item manifests supply the extrinsic lengths and the number of
+        import segments and justifications.
+        """
+        try:
+            if len(raw) > MAXIMUM_SIZE_AUDITABLE_BUNDLE:
+                raise ValueError("encoded bundle exceeds its limit")
+            stream = JamBytes(raw)
+            package = WorkPackage.from_jam_bytes(stream)
+            extrinsics = [
+                bytes(stream.get_next_bytes(entry.len))
+                for item in package.items for entry in item.extrinsic
+            ]
+            import_count = sum(len(item.import_segments) for item in package.items)
+            segments = [bytes(stream.get_next_bytes(EC_SEGMENT_SIZE)) for _ in range(import_count)]
+            justifications = []
+            max_proof_length = (MAXIMUM_NUMBER_EXPORTS_WORK_PACKAGE - 1).bit_length()
+            for _ in range(import_count):
+                length = VarInt64.decode(stream)
+                if length > max_proof_length:
+                    raise ValueError("import justification exceeds its maximum length")
+                justifications.append(bytes(stream.get_next_bytes(length * H256.byte_count)))
+            bundle = cls(package, extrinsics, segments, justifications)
+            if stream.get_remaining_length() or bundle.to_bytes() != raw:
+                raise ValueError("noncanonical encoding or trailing bytes")
+            return bundle
+        except (RemainingScaleBytesNotEmptyException, ValueError) as exc:
+            raise ProcessWorkpackageError(f"Malformed work-package bundle: {exc}") from exc
 
 
 @dataclass

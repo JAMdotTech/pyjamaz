@@ -17,14 +17,16 @@ from pyjamaz.refinement import Refinement
 from pyjamaz.exceptions import BlockValidationError
 from pyjamaz.fuzzer.v1.session import FuzzerSession
 from pyjamaz.fuzzer.v1.target import FuzzerTarget
-from pyjamaz.fuzzer.v1.types import FuzzerMessage, InitializeMessage, RefineBundle, WorkPackageBundle
+from pyjamaz.fuzzer.v1.types import FuzzerMessage, InitializeMessage, RefineBundle
 from pyjamaz.graypaper_constants import MAXIMUM_SIZE_IS_AUTH_CODE
 from pyjamaz.hashing import blake2b_256_hash as hash_blob
 from pyjamaz.hostcalls.invocation import pvm_invoke_is_authorized
 from pyjamaz.merkle import ConstantDepthMerkleTree, PatriciaMerkleTrie
 from pyjamaz.models.app import StateDump, Trace, TraceGenesis
 from pyjamaz.models.block import Block, Extrinsic, Header
-from pyjamaz.models.common import ImportSegment, RefinementContext, WorkExecResult, WorkItem, WorkItemExtrinsic, WorkPackage
+from pyjamaz.models.common import (
+    ImportSegment, RefinementContext, WorkExecResult, WorkItem, WorkItemExtrinsic, WorkPackage, WorkPackageBundle,
+)
 from pyjamaz.models.context import AppContext
 from pyjamaz.models.state import PendingChanges, ServicesState
 from pyjamaz.pvm.constants import Opcode
@@ -49,8 +51,10 @@ def refine_request():
     package = WorkPackage(0, bytes(32), RefinementContext(
         bytes(32), bytes(32), bytes(32), bytes(32), 0, [],
     ), b'', b'', [item])
-    bundle = WorkPackageBundle(package, [b'abc', b''], segments[1:3], [tree.trace(1), tree.trace(2)])
-    return RefineBundle(1, {reference: tree.root()}, 6, bundle)
+    bundle = WorkPackageBundle(
+        package, [b'abc', b''], segments[1:3], [b''.join(tree.trace(index)) for index in (1, 2)],
+    )
+    return RefineBundle(1, {reference: tree.root()}, 6, bundle.to_bytes())
 
 
 @pytest.fixture
@@ -113,17 +117,25 @@ def vm(monkeypatch):
 
 
 def test_bundle_encoding_and_imports_follow_manifest_order(refine_request):
-    bundle = refine_request.bundle
-    data = BundleData.from_parts(bundle.work_package, bundle.extrinsics, bundle.import_segments, bundle.justifications)
+    bundle = WorkPackageBundle.from_bytes(refine_request.bundle)
+    data = BundleData.from_bundle(bundle)
     extrinsics = [data.extrinsic_data(item) for item in bundle.work_package.items]
     segments = [data.import_segments(refine_request.segment_root_lookup, item) for item in bundle.work_package.items]
     encoded = data.assemble_bundle(bundle.work_package, refine_request.segment_root_lookup)
     assert extrinsics == [[b'abc', b'']]
-    assert segments == [bundle.import_segments]
+    assert segments == [bundle.imported_segments]
     assert encoded == (bundle.work_package.to_jam_bytes().to_bytes() + b'abc'
-                       + b''.join(bundle.import_segments)
+                       + b''.join(bundle.imported_segments)
                        + b''.join(b'\x02' + b''.join(path) for path in bundle.justifications))
-    assert encoded != bundle.to_jam_bytes().to_bytes()
+    assert encoded == refine_request.bundle
+    jam_encoded = bundle.to_jam_bytes().to_bytes()
+    assert jam_encoded == (
+        bundle.work_package.to_jam_bytes().to_bytes()
+        + Vec(Bytes).encode(bundle.extrinsic_data).to_bytes()
+        + Vec(Bytes).encode(bundle.imported_segments).to_bytes()
+        + Vec(Bytes).encode(bundle.justification_data).to_bytes()
+    )
+    assert WorkPackageBundle.from_jam_bytes(JamBytes(jam_encoded)) == bundle
 
 
 @pytest.mark.parametrize('fault', [
@@ -132,27 +144,27 @@ def test_bundle_encoding_and_imports_follow_manifest_order(refine_request):
     'missing_mapping', 'extra_mapping', 'wrong_mapping', 'short_segment',
 ])
 def test_invalid_bundles_are_rejected_before_execution(target, refine_request, vm, fault):
-    bundle = refine_request.bundle
+    bundle = WorkPackageBundle.from_bytes(refine_request.bundle)
     if fault == 'extra_extrinsic':
-        bundle.extrinsics.append(b'')
+        bundle.extrinsic_data.append(b'extra')
     elif fault == 'missing_extrinsic':
-        bundle.extrinsics.pop()
+        bundle.extrinsic_data.pop(0)
     elif fault == 'wrong_length':
-        bundle.extrinsics[0] = b'abcd'
+        bundle.extrinsic_data[0] = b'abcd'
     elif fault == 'wrong_hash':
-        bundle.extrinsics[0] = b'xyz'
+        bundle.extrinsic_data[0] = b'xyz'
     elif fault == 'extra_import':
-        bundle.import_segments.append(bytes(4104))
+        bundle.imported_segments.append(bytes(4104))
     elif fault == 'missing_import':
-        bundle.import_segments.pop()
+        bundle.imported_segments.pop()
     elif fault == 'missing_proof':
-        bundle.justifications.pop()
+        bundle.justification_data.pop()
     elif fault == 'wrong_segment':
-        bundle.import_segments[0] = bytes(4104)
+        bundle.imported_segments[0] = bytes(4104)
     elif fault == 'wrong_proof':
-        bundle.justifications[0][0] = bytes(32)
+        bundle.justification_data[0] = bytes(32) + bundle.justification_data[0][32:]
     elif fault == 'reversed_proof':
-        bundle.justifications[0].reverse()
+        bundle.justification_data[0] = b''.join(reversed(bundle.justifications[0]))
     elif fault == 'missing_mapping':
         refine_request.segment_root_lookup.clear()
     elif fault == 'extra_mapping':
@@ -160,7 +172,8 @@ def test_invalid_bundles_are_rejected_before_execution(target, refine_request, v
     elif fault == 'wrong_mapping':
         refine_request.segment_root_lookup[b'r' * 32] = bytes(32)
     elif fault == 'short_segment':
-        bundle.import_segments[0] = bytes(4103)
+        bundle.imported_segments[0] = bytes(4103)
+    refine_request.bundle = bundle.to_bytes()
 
     async def run():
         await initialize(target)
@@ -173,6 +186,8 @@ def test_invalid_bundles_are_rejected_before_execution(target, refine_request, v
 
 
 def test_refinement_uses_last_successful_state_without_mutating_it(target, refine_request, vm):
+    bundle = WorkPackageBundle.from_bytes(refine_request.bundle)
+
     async def run():
         genesis = await initialize(target)
         header = Header.default()
@@ -192,7 +207,7 @@ def test_refinement_uses_last_successful_state_without_mutating_it(target, refin
         assert report.package_spec.erasure_shards == refine_request.erasure_shards
         assert report.package_spec.erasure_root != bytes(32)
         assert report.results[0].result.ok == b'result'
-        assert vm.calls[0]['work_items_import_segments'] == [refine_request.bundle.import_segments]
+        assert vm.calls[0]['work_items_import_segments'] == [bundle.imported_segments]
         assert vm.calls[0]['extrinsics'] == [[b'abc', b'']]
         assert vm.calls[0]['services_state'].state_storage.get(MARKER) == (1).to_bytes(4, 'little')
         assert storage.change_sets == before
@@ -239,7 +254,7 @@ def test_authorization_failure_is_recoverable(target, refine_request, vm):
 
 
 def test_authorizer_code_size_includes_metadata(refine_request):
-    package = refine_request.bundle.work_package
+    package = WorkPackageBundle.from_bytes(refine_request.bundle).work_package
     code = PVMCode(0, 0, 1, [], bytes((Opcode.trap.value,)), [True]).to_jam_bytes().to_bytes()
     preimage = Bytes.encode(bytes(MAXIMUM_SIZE_IS_AUTH_CODE)).to_bytes() + bytes(11) + len(code).to_bytes(4, 'little') + code
     service_state = SimpleNamespace(historical_preimage_lookup=lambda **kwargs: preimage)
@@ -260,9 +275,11 @@ def test_real_authorizer_and_refine_pvm_on_historical_state(target, refine_reque
     preimage = (Bytes.encode(metadata).to_bytes() + bytes(8) + (4096).to_bytes(3, 'little')
                 + len(encoded_code).to_bytes(4, 'little') + encoded_code)
     code_hash = hash_blob(preimage)
-    package = refine_request.bundle.work_package
+    bundle = WorkPackageBundle.from_bytes(refine_request.bundle)
+    package = bundle.work_package
     package.auth_code_hash = package.items[0].code_hash = code_hash
     package.items[0].export_count = 0
+    refine_request.bundle = bundle.to_bytes()
     state = [
         (state_key_constructor_preimage(0, code_hash), preimage),
         (state_key_constructor_preimage_availability(0, code_hash, len(preimage)), Vec(U32).encode([0]).to_bytes()),
@@ -279,8 +296,9 @@ def test_real_authorizer_and_refine_pvm_on_historical_state(target, refine_reque
         assert report.results[0].refine_load.gas_used > 0
         assert report.package_spec.exports_count == 0
         assert report.package_spec.erasure_root != bytes(32)
-        # Reusing the same package at another historical time cannot retain stale code.
+        # A later historical lookup must observe the code's removal.
         package.context.lookup_anchor_slot = 10
+        refine_request.bundle = bundle.to_bytes()
         key = state_key_constructor_preimage_availability(0, code_hash, len(preimage))
         target.app.state_db.put(key, Vec(U32).encode([0, 10]).to_bytes())
         assert (await target.msg_refine_bundle(FuzzerMessage(refine_bundle=refine_request))).error == 'Unauthorized'
@@ -289,15 +307,16 @@ def test_real_authorizer_and_refine_pvm_on_historical_state(target, refine_reque
 
 
 def test_multiple_items_preserve_groups_and_export_offsets(target, refine_request, vm, monkeypatch):
-    package = refine_request.bundle.work_package
+    bundle = WorkPackageBundle.from_bytes(refine_request.bundle)
+    package = bundle.work_package
     second = deepcopy(package.items[0])
     second.export_count = 1
     second.import_segments.reverse()
     package.items.append(second)
-    bundle = refine_request.bundle
-    bundle.extrinsics += list(bundle.extrinsics)
-    bundle.import_segments += list(reversed(bundle.import_segments))
-    bundle.justifications += list(reversed(bundle.justifications))
+    bundle.extrinsic_data += list(bundle.extrinsic_data)
+    bundle.imported_segments += list(reversed(bundle.imported_segments))
+    bundle.justification_data += list(reversed(bundle.justification_data))
+    refine_request.bundle = bundle.to_bytes()
 
     def refine(**kwargs):
         vm.calls.append(kwargs)
@@ -318,7 +337,9 @@ def test_multiple_items_preserve_groups_and_export_offsets(target, refine_reques
         assert report.results[0].result.bad_exports
         assert report.results[1].result.ok == b'next'
         assert [c['export_segment_offset'] for c in vm.calls] == [0, 2]
-        assert vm.calls[1]['work_items_import_segments'] == [bundle.import_segments[:2], bundle.import_segments[2:]]
+        assert vm.calls[1]['work_items_import_segments'] == [
+            bundle.imported_segments[:2], bundle.imported_segments[2:],
+        ]
         assert vm.calls[1]['extrinsics'] == [[b'abc', b''], [b'abc', b'']]
         assert report.package_spec.exports_root == ConstantDepthMerkleTree([bytes(4104)] * 2 + [b'z' * 4104]).root()
 
@@ -373,8 +394,8 @@ def test_availability_matches_independent_per_segment_construction(refine_reques
     assert encode_shards(bytes.fromhex('615d17'), 3, 3) == [
         bytes.fromhex(s) for s in ('615d', '1700', '0000', '59d0', '0615', '756d')
     ]
-    bundle = refine_request.bundle
-    data = BundleData.from_parts(bundle.work_package, bundle.extrinsics, bundle.import_segments, bundle.justifications)
+    bundle = WorkPackageBundle.from_bytes(refine_request.bundle)
+    data = BundleData.from_bundle(bundle)
     encoded = data.assemble_bundle(bundle.work_package, refine_request.segment_root_lookup)
     exports = [bytes([i]) * 4104 for i in range(export_count)]
     originals = erasure_data_shards(6)
@@ -403,9 +424,9 @@ def test_dynamic_erasure_dimensions(refine_request, monkeypatch):
     from pyjamaz.graypaper_constants import valid_validator_count
     # Exercise the full-domain counts even when pytest runs with Tiny constants.
     monkeypatch.setattr(erasure, 'valid_validator_count', lambda n: valid_validator_count(n, core_count=341))
+    bundle = WorkPackageBundle.from_bytes(refine_request.bundle)
     for validators, originals in [(6, 3), (9, 4), (1020, 228), (1023, 342)]:
         assert erasure_data_shards(validators) == originals
-        bundle = refine_request.bundle
         spec = availability_spec(bundle.work_package.hash(), b'bundle', [bytes(4104)], validators)
         assert spec.erasure_shards == validators
         assert spec.erasure_root != bytes(32)
@@ -434,8 +455,9 @@ def test_socket_negotiation_and_rejection_recovery(target, refine_request, vm):
                 init = InitializeMessage(Header.default(), [(MARKER, bytes(4))], [])
                 await session.send_request(FuzzerMessage(initialize=init))
                 invalid = deepcopy(refine_request)
-                invalid.bundle.extrinsics[0] = b'bad'
-                assert (await session.send_request(FuzzerMessage(refine_bundle=invalid))).error
+                invalid.bundle = refine_request.bundle[:-1]
+                rejected = await session.send_request(FuzzerMessage(refine_bundle=invalid))
+                assert rejected.error.startswith('Malformed work-package bundle:')
                 expected = (await target.msg_refine_bundle(FuzzerMessage(refine_bundle=deepcopy(refine_request)))).work_report
                 response = await session.send_request(FuzzerMessage(refine_bundle=refine_request))
                 assert response.work_report.to_jam_bytes().to_bytes() == expected.to_jam_bytes().to_bytes()

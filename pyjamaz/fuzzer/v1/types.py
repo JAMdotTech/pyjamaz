@@ -6,10 +6,10 @@ from typing import Dict, List, Tuple, Optional
 from jamcodec.exceptions import ScaleDecodeException
 from jamcodec.base import JamBytes
 from jamcodec.mixins import Serializable
-from jamcodec.types import U8, String, Vec, Array, Bytes, Tuple as JamTuple, H256, Null, UnsignedInteger, U16, U32, Map
+from jamcodec.types import U8, String, Vec, Array, Bytes, Tuple as JamTuple, H256, UnsignedInteger, U16, U32, Map
 
 from pyjamaz.models.block import Block, Header
-from pyjamaz.models.common import WorkPackage, WorkReport
+from pyjamaz.models.common import WorkReport
 from pyjamaz.settings import FUZZER_MAX_MESSAGE_SIZE as MAX_MESSAGE_SIZE
 
 HEADER_LEN = 4
@@ -137,19 +137,11 @@ class PeerInfoMessage(Serializable):
 
 
 @dataclass
-class WorkPackageBundle(Serializable):
-    work_package: WorkPackage = field(metadata={'codec': WorkPackage.to_codec_def()})
-    extrinsics: List[bytes] = field(metadata={'codec': Vec(Bytes)})
-    import_segments: List[bytes] = field(metadata={'codec': Vec(Array(U8, 4104))})
-    justifications: List[List[bytes]] = field(metadata={'codec': Vec(Vec(H256))})
-
-
-@dataclass
 class RefineBundle(Serializable):
     core_index: int = field(metadata={'codec': U16})
     segment_root_lookup: Dict[bytes, bytes] = field(metadata={'codec': Map(H256, H256)})
     erasure_shards: int = field(metadata={'codec': U16})
-    bundle: WorkPackageBundle = field(metadata={'codec': WorkPackageBundle.to_codec_def()})
+    bundle: bytes = field(metadata={'codec': Bytes})
 
 
 @dataclass
@@ -177,7 +169,7 @@ class FuzzerMessage(Serializable):
 
     @classmethod
     async def fuzzer_decode(cls, reader: asyncio.StreamReader) -> "FuzzerMessage":
-        """Read one framed JSON message and return it as a dict."""
+        """Read one length-prefixed JAM message."""
         header = await reader.readexactly(HEADER_LEN)
         length = int.from_bytes(header, "little")
         if length > MAX_MESSAGE_SIZE:
