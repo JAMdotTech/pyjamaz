@@ -471,6 +471,8 @@ def invoke_native(
     """
     Numba compiled core interpreter loop
 
+    GP-0.8.1-section:A.5.12 | Clamp both load_imm_jump_ind register operands.
+
     Returns:
         Error code (0 = success, >0 = specific error)
     """
@@ -1318,10 +1320,10 @@ def invoke_native(
                 # Invalid opcode
                 return sync_state_and_return(reg, registers_out, state_out, EXIT_PANIC, pc, gas, inst_nr, exit_value, skip_len, ERROR_PANIC_TRAP, current_block_start)
 
-        # GP-0.8.0-section:A.5.12
+        # GP-0.8.1-section:A.5.12
         elif inst_type == inst_reg_reg_imm_imm:
             r_a = min(12, code[pc + 1] % 16)
-            r_b = code[pc + 1] // 16
+            r_b = min(12, code[pc + 1] // 16)
 
             w_b = reg[r_b]
 
@@ -2154,9 +2156,10 @@ class PVMInterpreter:
         self.current_block_start = 0 if value else -1
 
     def invoke(self, pc: int, gas: int):
-        """
-        Pure JIT invoke that uses only Numba compilation.
-        No fallback to Python interpreter.
+        """GP-0.8.1-eq:A.1 | Invoke the PVM using Numba.
+
+        GP-0.8.1-section:A.5.2 | Return the sign-extended host-call immediate
+        as an unsigned 64-bit register value.
         """
         checked_gas = validate_pvm_gas(gas)
         # Note: detect if we're resuming from a page fault (skip first block charge)
@@ -2241,6 +2244,9 @@ class PVMInterpreter:
         self.status = int(state_out[STATE_STATUS])
         pc_out_val = np.uint32(state_out[STATE_PC])
         self.exit_value = int(state_out[STATE_EXIT_VALUE])
+        if self.status == ExitReason.host_halt.value:
+            # The native state buffer carries the immediate in a signed slot.
+            self.exit_value &= (1 << 64) - 1
         skip_len = int(state_out[STATE_SKIP_LEN])
         self.gas = int(state_out[STATE_GAS]) & ((1 << 64) - 1)
         self.inst_nr = np.uint32(state_out[STATE_INST_NR])

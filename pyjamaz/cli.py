@@ -1,7 +1,7 @@
 import bisect
 import logging
 import traceback
-from asyncio import CancelledError
+from asyncio import CancelledError, IncompleteReadError
 from dataclasses import fields, is_dataclass
 from datetime import datetime, timezone
 import json
@@ -831,6 +831,18 @@ def _read_refinement_fixture(file, codec):
         raise click.ClickException(f'Invalid refinement fixture {file}: {exc}') from exc
 
 
+def _refinement_differences(expected, response):
+    if expected is None:
+        return [] if response.error is not None else ['Expected a Refine Error, got a WorkReport']
+    if response.error is not None:
+        return [f'Fuzzer RefineBundle failed: {response.error}']
+    if response.work_report is None:
+        return ['Unexpected fuzzer response to RefineBundle: expected work_report']
+    if response.work_report.to_jam_bytes().to_bytes() != expected.to_jam_bytes().to_bytes():
+        return ['Work report mismatch:\n' + '\n'.join(_report_differences(expected, response.work_report))]
+    return []
+
+
 async def _replay_refinement_trace(session, fixture_file):
     from pyjamaz.fuzzer.v1.types import RefineBundle
     from pyjamaz.models.common import WorkReport
@@ -849,15 +861,7 @@ async def _replay_refinement_trace(session, fixture_file):
         raise click.ClickException(f'Fuzzer initial state root mismatch in refinement fixture {folder}')
 
     response = await session.send_request(FuzzerMessage(refine_bundle=request))
-    failures = []
-    if response.error is not None:
-        failures.append(f'Fuzzer RefineBundle failed: {response.error}')
-    elif response.work_report is None:
-        failures.append('Unexpected fuzzer response to RefineBundle: expected work_report')
-    elif response.work_report.to_jam_bytes().to_bytes() != expected.to_jam_bytes().to_bytes():
-        failures.append('Work report mismatch:\n' + '\n'.join(
-            _report_differences(expected, response.work_report),
-        ))
+    failures = _refinement_differences(expected, response)
 
     state_response = await session.send_request(FuzzerMessage(get_state=genesis.header.hash))
     if state_response.state is None:
@@ -874,11 +878,40 @@ async def _replay_refinement_trace(session, fixture_file):
     logging.info(f'✅ Refinement report matches {folder / "report.bin"}; initialized state unchanged')
 
 
+async def _replay_refinement_batch(session, fixture_file: Path, active_anchor: bytes) -> tuple[int, int]:
+    from pyjamaz.fuzzer.v1.trace import TraceRefine
+
+    batch = _read_refinement_fixture(fixture_file, TraceRefine)
+    if batch.anchor != active_anchor:
+        raise click.ClickException(
+            f'Refinement batch {fixture_file} anchor mismatch '
+            f'(batch={format_hash(batch.anchor)}, active={format_hash(active_anchor)})'
+        )
+    if not session.features.refine:
+        raise click.ClickException(f'Refinement was not negotiated; target cannot replay {fixture_file}')
+
+    mismatches = 0
+    for index, case in enumerate(batch.cases, start=1):
+        try:
+            response = await session.send_request(FuzzerMessage(refine_bundle=case.request))
+        except (IncompleteReadError, ConnectionError) as exc:
+            raise click.ClickException(
+                f'Target disconnected during refinement batch {fixture_file}, case {index}'
+            ) from exc
+        failures = _refinement_differences(case.expected.ok, response)
+        if failures:
+            mismatches += 1
+            logging.error('Refinement batch %s case %d\n%s', fixture_file, index, '\n'.join(failures))
+    logging.info('✅ Refinement batch %s matched %d/%d responses',
+                 fixture_file, len(batch.cases) - mismatches, len(batch.cases))
+    return len(batch.cases), mismatches
+
+
 @fuzzer.command('traces', help='Replay block and refinement traces against a fuzzer target over UNIX socket.')
 @click.argument('traces_dir', type=click.Path(exists=True))
 @click.option('--socket-path', 'socket_path', type=str, default="/tmp/jam_target.sock", show_default=True)
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
-@click.option('--prompt-on-diff', is_flag=True, help="Prompt on state diff ")
+@click.option('--prompt-on-diff', is_flag=True, help="Prompt when a state root or refinement response differs.")
 async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt_on_diff: bool):
     from pyjamaz.merkle import PatriciaMerkleTrie
 
@@ -889,8 +922,11 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
     start_time = time.time()
     connected = False
     mismatch_count = 0
+    refine_count = 0
+    refine_mismatches = 0
     last_parent = None
     last_was_refinement = False
+    active_anchor = None
 
     def require_response(response, field, operation):
         if response.error is not None:
@@ -915,9 +951,9 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
                     f'Incomplete refinement fixture: missing {report_file.parent / "refine.bin"}'
                 )
 
-        for nr, block_file in enumerate(traces_files, start=1):
-            logging.info(f'📂 Processing trace file {block_file}')
-            if block_file.name == 'refine.bin':
+        for nr, trace_file in enumerate(traces_files, start=1):
+            logging.info(f'📂 Processing trace file {trace_file}')
+            if trace_file.name == 'refine.bin':
                 # Refinement fixtures always start from their own genesis state,
                 # even when the directory also contains block traces.
                 if last_parent is not None:
@@ -925,13 +961,14 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
                     connected = False
                     await fuzzer_session.connect()
                     connected = True
-                await _replay_refinement_trace(fuzzer_session, block_file)
-                last_parent = block_file.parent
+                await _replay_refinement_trace(fuzzer_session, trace_file)
+                last_parent = trace_file.parent
                 last_was_refinement = True
                 continue
-            trace = Trace.from_jam_bytes(JamBytes(block_file.read_bytes()))
+            is_refine_batch = trace_file.name.endswith('.refine.bin')
+            trace = None if is_refine_batch else Trace.from_jam_bytes(JamBytes(trace_file.read_bytes()))
 
-            if block_file.parent != last_parent or last_was_refinement:
+            if trace_file.parent != last_parent or last_was_refinement:
                 if last_parent is not None:
                     # Each trace chain has its own handshake and Initialize.
                     await fuzzer_session.close()
@@ -940,7 +977,7 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
                     connected = True
                 # Initialize
                 ancestry = []
-                genesis_file = block_file.parent / "genesis.bin"
+                genesis_file = trace_file.parent / "genesis.bin"
                 checkpoint = not genesis_file.exists()
 
                 if not checkpoint:
@@ -949,10 +986,14 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
                     init_header = genesis.header
 
                 else:
-                    if not any(candidate.parent == block_file.parent
+                    if trace is None:
+                        raise click.ClickException(
+                            f'Refinement batch {trace_file} requires genesis.bin or a preceding block checkpoint'
+                        )
+                    if not any(candidate.parent == trace_file.parent
                                for candidate in traces_files[nr:]):
                         raise click.ClickException(
-                            f"trace {block_file} has no subsequent block to replay "
+                            f"trace {trace_file} has no subsequent block or refinement batch to replay "
                             "from an initialization checkpoint"
                         )
                     # A shortened trace begins with the trusted checkpoint,
@@ -960,7 +1001,7 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
                     init_header = trace.block.header
                     state = trace.post_state
                     if PatriciaMerkleTrie(state.keyvals).root() != state.state_root:
-                        raise click.ClickException(f"Checkpoint state root mismatch in trace {block_file}")
+                        raise click.ClickException(f"Checkpoint state root mismatch in trace {trace_file}")
 
                 request = FuzzerMessage(
                     initialize=InitializeMessage(
@@ -978,14 +1019,26 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
                         f'Fuzzer initial state root mismatch: exp={format_hash(state.state_root)} got={format_hash(state_root)}'
                     )
 
-                last_parent = block_file.parent
+                last_parent = trace_file.parent
                 last_was_refinement = False
+                active_anchor = init_header.hash
                 if checkpoint:
                     logging.info(
-                        f"📌 Using {block_file.name} as initialization checkpoint "
+                        f"📌 Using {trace_file.name} as initialization checkpoint "
                         f"at slot {init_header.timeslot}"
                     )
                     continue
+
+            if is_refine_batch:
+                count, mismatches = await _replay_refinement_batch(fuzzer_session, trace_file, active_anchor)
+                refine_count += count
+                refine_mismatches += mismatches
+                if mismatches and prompt_on_diff:
+                    answer = await click.prompt("Press Enter to continue or type 'q' to quit", default='', show_default=False)
+                    if answer.lower() == 'q':
+                        logging.info('✋ User aborted.')
+                        break
+                continue
 
             verbose and logging.debug(f'Import block: h={format_hash(trace.block.header.hash)} p={format_hash(trace.block.header.parent)} ts={trace.block.header.timeslot}')
             response = await fuzzer_session.send_request(FuzzerMessage(import_block=trace.block))
@@ -998,12 +1051,13 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
                 state_root = PatriciaMerkleTrie(require_response(response, 'state', 'GetState')).root()
             else:
                 state_root = require_response(response, 'state_root', 'ImportBlock')
+                active_anchor = trace.block.header.hash
 
             if state_root == trace.post_state.state_root:
                 logging.info(f'✅ State root matches for block {format_hash(trace.block.header.hash)} ({format_hash(state_root)})')
             else:
                 mismatch_count += 1
-                logging.error(f'Fuzzer state root mismatch in trace "{block_file.parent.name}/{block_file.name}": exp={format_hash(trace.post_state.state_root)} got={format_hash(state_root)}')
+                logging.error(f'Fuzzer state root mismatch in trace "{trace_file.parent.name}/{trace_file.name}": exp={format_hash(trace.post_state.state_root)} got={format_hash(state_root)}')
                 if prompt_on_diff:
                     answer = await click.prompt("Press Enter to continue or type 'q' to quit", default='', show_default=False)
                     if answer.lower() == 'q':
@@ -1015,10 +1069,19 @@ async def fuzzer_traces(traces_dir: str, socket_path: str, verbose: bool, prompt
             await fuzzer_session.close()
 
     logging.info(f'Fuzzer session finished in {time.time() - start_time} seconds')
+    if refine_count:
+        logging.info('Refinement responses matched %d/%d', refine_count - refine_mismatches, refine_count)
+    failures = []
     if mismatch_count:
-        raise click.ClickException(
+        failures.append(
             f"{mismatch_count} fuzzer trace state-root mismatch{'es' if mismatch_count != 1 else ''}"
         )
+    if refine_mismatches:
+        failures.append(
+            f"{refine_mismatches} refinement response mismatch{'es' if refine_mismatches != 1 else ''}"
+        )
+    if failures:
+        raise click.ClickException(', '.join(failures))
 
 
 @fuzzer.command('target', help='Start Fuzzer target over UNIX socket.')

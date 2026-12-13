@@ -8,13 +8,14 @@ from typing import Optional
 from pyjamaz.availability import BundleData
 from pyjamaz.exceptions import BlockValidationError, ProcessWorkpackageError, StateTransitionError
 from pyjamaz.models.block import AncestorReference
+from pyjamaz.models.common import WorkPackageBundle
 from pyjamaz.models.state import PendingChanges, ServicesState
 from pyjamaz.refinement import Refinement
 from pyjamaz.state.storage import StateStorage
 from pyjamaz.storage import InMemoryStorageEngine
 from pyjamaz.settings import APP_VERSION, GP_VERSION, FUZZER_VERSION, FUZZER_FEATURE_FORK, FUZZER_FEATURE_ANCESTRY, \
     FUZZER_FEATURE_REFINE, TEST_SUITE
-from pyjamaz.fuzzer.v1.types import FuzzerMessage, PeerInfoMessage, Version, Features
+from pyjamaz.fuzzer.v1.types import Features, FuzzerMessage, PeerInfoMessage, Version
 from pyjamaz.utils import format_hash
 
 
@@ -148,13 +149,10 @@ class FuzzerTarget:
         services.set_state_storage(StateStorage(engine))
         services.pending_changes = PendingChanges()
         request = req.refine_bundle
-        bundle = request.bundle
 
         def compute():
-            data = BundleData.from_parts(
-                bundle.work_package, bundle.extrinsics, bundle.import_segments, bundle.justifications,
-            )
-            return Refinement(services, data).compute_work_report(
+            bundle = WorkPackageBundle.from_bytes(request.bundle)
+            return Refinement(services, BundleData.from_bundle(bundle)).compute_work_report(
                 bundle.work_package, request.core_index, request.segment_root_lookup, request.erasure_shards,
             )
 

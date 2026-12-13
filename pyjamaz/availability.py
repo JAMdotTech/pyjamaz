@@ -14,7 +14,7 @@ from pyjamaz.graypaper_constants import (
 )
 from pyjamaz.hashing import blake2b_256_hash
 from pyjamaz.merkle import ConstantDepthMerkleTree, WellBalancedMerkleTree
-from pyjamaz.models.common import ImportSegment, WorkItem, WorkPackage, WorkPackageSpec
+from pyjamaz.models.common import ImportSegment, WorkItem, WorkPackage, WorkPackageBundle, WorkPackageSpec
 
 
 class DataUnavailable(ProcessWorkpackageError):
@@ -91,6 +91,13 @@ class BundleData:
     imports: dict[tuple[bytes, int], ImportedSegment] = field(default_factory=dict)
 
     @classmethod
+    def from_bundle(cls, bundle: WorkPackageBundle) -> "BundleData":
+        """GP-0.8.1-eq:14.16 | Index an auditable bundle for the work-item data lookups."""
+        return cls.from_parts(
+            bundle.work_package, bundle.extrinsic_data, bundle.imported_segments, bundle.justifications,
+        )
+
+    @classmethod
     def from_parts(cls, package: WorkPackage, extrinsics: list[bytes], segments: list[bytes],
                    justifications: list[list[bytes]]) -> "BundleData":
         """Adapt the fuzzer's flat wire sequences, checking their manifest cardinalities."""
@@ -150,18 +157,13 @@ class BundleData:
         return [entry.justification for entry in self._verified_imports(mappings, item)]
 
     def assemble_bundle(self, package: WorkPackage, mappings: dict[bytes, bytes]) -> bytes:
-        # GP-0.8.1-eq:14.17: B(p,l) = E(p, X#(p_w), S_l#(p_w), J_l#(p_w)).
-        output = bytearray(package.to_jam_bytes().to_bytes())
-        for item in package.items:
-            for blob in self.extrinsic_data(item):
-                output.extend(blob)
-        for item in package.items:
-            for segment in self.import_segments(mappings, item):
-                output.extend(segment)
-        for item in package.items:
-            for proof in self.import_justifications(mappings, item):
-                output.extend(Vec(H256).encode(list(proof)).to_bytes())
-        return bytes(output)
+        """GP-0.8.1-eq:14.17 (B) | Assemble the auditable bundle from verified data."""
+        return WorkPackageBundle(
+            package,
+            [blob for item in package.items for blob in self.extrinsic_data(item)],
+            [segment for item in package.items for segment in self.import_segments(mappings, item)],
+            [b''.join(proof) for item in package.items for proof in self.import_justifications(mappings, item)],
+        ).to_bytes()
 
 
 def zero_pad(alignment: int, data: bytes) -> bytes:
