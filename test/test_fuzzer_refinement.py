@@ -1,5 +1,7 @@
 import asyncio
+from collections import deque
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 
@@ -17,7 +19,8 @@ from pyjamaz.refinement import Refinement
 from pyjamaz.exceptions import BlockValidationError
 from pyjamaz.fuzzer.v1.session import FuzzerSession
 from pyjamaz.fuzzer.v1.target import FuzzerTarget
-from pyjamaz.fuzzer.v1.types import FuzzerMessage, InitializeMessage, RefineBundle
+from pyjamaz.fuzzer.v1.trace import TraceRefine, TraceRefineCase, TraceRefineResult
+from pyjamaz.fuzzer.v1.types import Features, FuzzerMessage, InitializeMessage, RefineBundle
 from pyjamaz.graypaper_constants import MAXIMUM_SIZE_IS_AUTH_CODE
 from pyjamaz.hashing import blake2b_256_hash as hash_blob
 from pyjamaz.hostcalls.invocation import pvm_invoke_is_authorized
@@ -25,7 +28,8 @@ from pyjamaz.merkle import ConstantDepthMerkleTree, PatriciaMerkleTrie
 from pyjamaz.models.app import StateDump, Trace, TraceGenesis
 from pyjamaz.models.block import Block, Extrinsic, Header
 from pyjamaz.models.common import (
-    ImportSegment, RefinementContext, WorkExecResult, WorkItem, WorkItemExtrinsic, WorkPackage, WorkPackageBundle,
+    ImportSegment, RefinementContext, WorkDigest, WorkExecResult, WorkItem, WorkItemExtrinsic, WorkPackage,
+    WorkPackageBundle, WorkPackageSpec, WorkReport,
 )
 from pyjamaz.models.context import AppContext
 from pyjamaz.models.state import PendingChanges, ServicesState
@@ -603,3 +607,154 @@ def test_trace_runner_reconnects_for_separate_chains(target, tmp_path, monkeypat
             await server.wait_closed()
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def run_fuzzer_trace(tmp_path, monkeypatch):
+    from pyjamaz import cli
+
+    monkeypatch.setattr(cli, 'setup_logging', lambda *_: None)
+
+    def run(exchanges):
+        remaining = deque(exchanges)
+
+        class RecordedSession:
+            features = Features(refine=True)
+
+            def __init__(self, path, app):
+                self.initialized = False
+
+            async def connect(self):
+                self.initialized = False
+
+            async def close(self):
+                pass
+
+            async def send_request(self, request):
+                assert self.initialized == (request.initialize is None)
+                self.initialized = True
+                expected, response = remaining.popleft()
+                assert request == expected
+                return response
+
+        monkeypatch.setattr(cli, 'FuzzerSession', RecordedSession)
+        invocation = CliRunner().invoke(cli.main, ['fuzzer', 'traces', str(tmp_path)])
+        result = asyncio.run(invocation)
+        assert not remaining, result.output or result.exception
+        return result
+
+    return run
+
+
+@pytest.fixture
+def trace_work_report(refine_request):
+    package = WorkPackageBundle.from_bytes(refine_request.bundle).work_package
+    return WorkReport(
+        package_spec=WorkPackageSpec(
+            package.hash(), len(refine_request.bundle), bytes(32), bytes(32), 0,
+            erasure_shards=refine_request.erasure_shards,
+        ),
+        context=package.context,
+        core_index=refine_request.core_index,
+        authorizer_hash=package.authorizer_hash(),
+        auth_gas_used=3,
+        auth_output=b'auth',
+        segment_root_lookup=refine_request.segment_root_lookup,
+        results=[WorkDigest.from_work_item(package.items[0], WorkExecResult(ok=b'result'), 7)],
+    )
+
+
+def test_trace_runner_replays_numbered_refinement_batches(
+    tmp_path, run_fuzzer_trace, refine_request, trace_work_report,
+):
+    states = [[(MARKER, value.to_bytes(4, 'little'))] for value in (0, 1, 2)]
+    initial, checkpoint, posterior = [StateDump(PatriciaMerkleTrie(state).root(), state) for state in states]
+    genesis = Header.default()
+    checkpoint_header = replace(genesis, parent=genesis.hash, parent_state_root=initial.state_root, timeslot=46)
+    next_header = replace(
+        checkpoint_header, parent=checkpoint_header.hash, parent_state_root=checkpoint.state_root, timeslot=47,
+    )
+    next_block = Block(next_header, Extrinsic.default())
+    success = TraceRefineCase(refine_request, TraceRefineResult(ok=trace_work_report))
+    unauthorized = replace(refine_request, core_index=0)
+    error = TraceRefineCase(unauthorized, TraceRefineResult(err='Authorization failed'))
+
+    first = tmp_path / 'first'
+    first.mkdir()
+    (first / 'genesis.bin').write_bytes(TraceGenesis(genesis, initial).to_jam_bytes().to_bytes())
+    genesis_batch = TraceRefine(genesis.hash, [success, error])
+    (first / '00000000.refine.bin').write_bytes(genesis_batch.to_jam_bytes().to_bytes())
+    second = tmp_path / 'second'
+    second.mkdir()
+    checkpoint_trace = Trace(initial, Block(checkpoint_header, Extrinsic.default()), checkpoint)
+    (second / '00000046.bin').write_bytes(checkpoint_trace.to_jam_bytes().to_bytes())
+    (second / '00000047.bin').write_bytes(Trace(checkpoint, next_block, posterior).to_jam_bytes().to_bytes())
+    for slot, header in [(46, checkpoint_header), (47, next_header)]:
+        batch = TraceRefine(header.hash, [success])
+        (second / f'{slot:08d}.refine.bin').write_bytes(batch.to_jam_bytes().to_bytes())
+
+    initialize = FuzzerMessage(initialize=InitializeMessage(genesis, initial.keyvals, []))
+    initialize_checkpoint = FuzzerMessage(initialize=InitializeMessage(checkpoint_header, checkpoint.keyvals, []))
+    refine = FuzzerMessage(refine_bundle=refine_request)
+    work_report = FuzzerMessage(work_report=trace_work_report)
+    result = run_fuzzer_trace([
+        (initialize, FuzzerMessage(state_root=initial.state_root)),
+        (refine, work_report),
+        (FuzzerMessage(refine_bundle=unauthorized), FuzzerMessage(error='Unauthorized')),
+        (initialize_checkpoint, FuzzerMessage(state_root=checkpoint.state_root)),
+        (refine, work_report),
+        (FuzzerMessage(import_block=next_block), FuzzerMessage(state_root=posterior.state_root)),
+        (refine, work_report),
+    ])
+    assert result.exit_code == 0, result.output or result.exception
+
+
+@pytest.mark.parametrize('bad_anchor', [False, True])
+def test_trace_runner_reports_numbered_refinement_mismatch(
+    tmp_path, run_fuzzer_trace, refine_request, trace_work_report, caplog, bad_anchor,
+):
+    genesis = Header.default()
+    keyvals = [(MARKER, bytes(4))]
+    state = StateDump(PatriciaMerkleTrie(keyvals).root(), keyvals)
+    (tmp_path / 'genesis.bin').write_bytes(TraceGenesis(genesis, state).to_jam_bytes().to_bytes())
+    anchor = bytes(32) if bad_anchor else genesis.hash
+    expected_report = TraceRefineCase(refine_request, TraceRefineResult(ok=trace_work_report))
+    expected_error = TraceRefineCase(refine_request, TraceRefineResult(err='Authorization failed'))
+    batch = TraceRefine(anchor, [expected_report, expected_error, expected_report])
+    (tmp_path / '00000000.refine.bin').write_bytes(batch.to_jam_bytes().to_bytes())
+
+    initialize = FuzzerMessage(initialize=InitializeMessage(genesis, keyvals, []))
+    exchanges = [(initialize, FuzzerMessage(state_root=state.state_root))]
+    if not bad_anchor:
+        refine = FuzzerMessage(refine_bundle=refine_request)
+        work_report = FuzzerMessage(work_report=trace_work_report)
+        differing_report = FuzzerMessage(work_report=replace(trace_work_report, auth_gas_used=4))
+        exchanges.extend([(refine, differing_report), (refine, work_report), (refine, work_report)])
+
+    result = run_fuzzer_trace(exchanges)
+    assert result.exit_code == 1, result.output or result.exception
+    if bad_anchor:
+        assert 'anchor mismatch' in result.output
+    else:
+        assert '2 refinement response mismatches' in result.output
+        assert 'auth_gas_used' in caplog.text
+        assert 'Expected a Refine Error, got a WorkReport' in caplog.text
+
+
+def test_trace_runner_still_replays_standalone_refinement(
+    tmp_path, run_fuzzer_trace, refine_request, trace_work_report,
+):
+    genesis = Header.default()
+    keyvals = [(MARKER, bytes(4))]
+    state = StateDump(PatriciaMerkleTrie(keyvals).root(), keyvals)
+    (tmp_path / 'genesis.bin').write_bytes(TraceGenesis(genesis, state).to_jam_bytes().to_bytes())
+    (tmp_path / 'refine.bin').write_bytes(refine_request.to_jam_bytes().to_bytes())
+    (tmp_path / 'report.bin').write_bytes(trace_work_report.to_jam_bytes().to_bytes())
+
+    initialize = FuzzerMessage(initialize=InitializeMessage(genesis, keyvals, []))
+    result = run_fuzzer_trace([
+        (initialize, FuzzerMessage(state_root=state.state_root)),
+        (FuzzerMessage(refine_bundle=refine_request), FuzzerMessage(work_report=trace_work_report)),
+        (FuzzerMessage(get_state=genesis.hash), FuzzerMessage(state=keyvals)),
+    ])
+    assert result.exit_code == 0, result.output or result.exception
