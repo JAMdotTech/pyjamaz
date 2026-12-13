@@ -471,6 +471,8 @@ def invoke_native(
     """
     Numba compiled core interpreter loop
 
+    GP-0.8.1-section:A.5.12 | Clamp both load_imm_jump_ind register operands.
+
     Returns:
         Error code (0 = success, >0 = specific error)
     """
@@ -1318,10 +1320,10 @@ def invoke_native(
                 # Invalid opcode
                 return sync_state_and_return(reg, registers_out, state_out, EXIT_PANIC, pc, gas, inst_nr, exit_value, skip_len, ERROR_PANIC_TRAP, current_block_start)
 
-        # GP-0.8.0-section:A.5.12
+        # GP-0.8.1-section:A.5.12
         elif inst_type == inst_reg_reg_imm_imm:
             r_a = min(12, code[pc + 1] % 16)
-            r_b = code[pc + 1] // 16
+            r_b = min(12, code[pc + 1] // 16)
 
             w_b = reg[r_b]
 
