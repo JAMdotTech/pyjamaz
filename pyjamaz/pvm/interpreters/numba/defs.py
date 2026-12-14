@@ -380,21 +380,30 @@ def read_uint_jit(code: npt.NDArray[U8], addr: U32, length: U8) -> U64:
 def mem_write_jit(addr: U64, value: U64, bytes_to_write: U8,
                   section_starts, section_ends, section_arrays,
                   section_access) -> (I32, U64):
-    """A.9: validate every byte before committing any memory mutation."""
+    """GP-0.8.1-eq:A.9 (ε^μ) | Validate and write bytes with wraparound fault/panic ordering.
+
+    Checks accessed indices in linear order modulo 2^32 before mutating RAM.
+    Returns ``(-2, 0)`` to panic when the first inaccessible byte falls below
+    ``2^16``, ``(-1, page_addr)`` to fault on its page otherwise, and
+    ``(0, 0)`` once all bytes are written.
+    """
     addr = addr & U32_MASK
-    if addr < U64(65536) or addr + U64(bytes_to_write) > U64(1 << 32):
+    if addr < U64(65536):
         return I32(-2), U64(0)
-    for index in range(len(section_starts)):
-        if section_starts[index] <= addr and addr + U64(bytes_to_write) <= section_ends[index]:
-            if section_access[index] < MEM_W:
-                return I32(-1), addr & U64(0xFFFFF000)
-            offset = int(addr - section_starts[index])
-            for byte in range(int(bytes_to_write)):
-                section_arrays[index][offset + byte] = U8(value >> U64(8 * byte))
-            return I32(0), U64(0)
+    if addr + U64(bytes_to_write) <= U64(1 << 32):
+        for index in range(len(section_starts)):
+            if section_starts[index] <= addr and addr + U64(bytes_to_write) <= section_ends[index]:
+                if section_access[index] < MEM_W:
+                    return I32(-1), addr & U64(0xFFFFF000)
+                offset = int(addr - section_starts[index])
+                for byte in range(int(bytes_to_write)):
+                    section_arrays[index][offset + byte] = U8(value >> U64(8 * byte))
+                return I32(0), U64(0)
     locations = np.empty(int(bytes_to_write), dtype=np.int32)
     for byte in range(int(bytes_to_write)):
-        address = addr + U64(byte)
+        address = (addr + U64(byte)) & U32_MASK
+        if address < U64(65536):
+            return I32(-2), U64(0)
         found = I32(-1)
         for index in range(len(section_starts)):
             if section_starts[index] <= address < section_ends[index]:
@@ -405,7 +414,7 @@ def mem_write_jit(addr: U64, value: U64, bytes_to_write: U8,
         locations[byte] = found
     for byte in range(int(bytes_to_write)):
         index = locations[byte]
-        offset = int(addr + U64(byte) - section_starts[index])
+        offset = int(((addr + U64(byte)) & U32_MASK) - section_starts[index])
         section_arrays[index][offset] = U8(value >> U64(8 * byte))
     return I32(0), U64(0)
 
@@ -421,19 +430,28 @@ def mem_write_jit(addr: U64, value: U64, bytes_to_write: U8,
 def mem_read_jit(addr: U64, bytes_to_read: U8,
                  section_starts, section_ends, section_arrays,
                  section_access) -> (I32, U64):
-    """A.9: validate every byte before committing any memory mutation."""
+    """GP-0.8.1-eq:A.9 (ε^μ) | Validate and read bytes with wraparound fault/panic ordering.
+
+    Checks accessed indices in linear order modulo 2^32 before reading RAM.
+    Returns ``(-2, 0)`` to panic when the first inaccessible byte falls below
+    ``2^16``, ``(-1, page_addr)`` to fault on its page otherwise, and
+    ``(0, value)`` when all bytes are readable.
+    """
     addr = addr & U32_MASK
-    if addr < U64(65536) or addr + U64(bytes_to_read) > U64(1 << 32):
+    if addr < U64(65536):
         return I32(-2), U64(0)
-    for index in range(len(section_starts)):
-        if section_starts[index] <= addr and addr + U64(bytes_to_read) <= section_ends[index]:
-            if section_access[index] < MEM_R:
-                return I32(-1), addr & U64(0xFFFFF000)
-            offset = int(addr - section_starts[index])
-            return I32(0), read_uint_jit(section_arrays[index], offset, bytes_to_read)
+    if addr + U64(bytes_to_read) <= U64(1 << 32):
+        for index in range(len(section_starts)):
+            if section_starts[index] <= addr and addr + U64(bytes_to_read) <= section_ends[index]:
+                if section_access[index] < MEM_R:
+                    return I32(-1), addr & U64(0xFFFFF000)
+                offset = int(addr - section_starts[index])
+                return I32(0), read_uint_jit(section_arrays[index], offset, bytes_to_read)
     locations = np.empty(int(bytes_to_read), dtype=np.int32)
     for byte in range(int(bytes_to_read)):
-        address = addr + U64(byte)
+        address = (addr + U64(byte)) & U32_MASK
+        if address < U64(65536):
+            return I32(-2), U64(0)
         found = I32(-1)
         for index in range(len(section_starts)):
             if section_starts[index] <= address < section_ends[index]:
@@ -445,6 +463,6 @@ def mem_read_jit(addr: U64, bytes_to_read: U8,
     value = U64(0)
     for byte in range(int(bytes_to_read)):
         index = locations[byte]
-        offset = int(addr + U64(byte) - section_starts[index])
+        offset = int(((addr + U64(byte)) & U32_MASK) - section_starts[index])
         value |= U64(section_arrays[index][offset]) << U64(8 * byte)
     return I32(0), value

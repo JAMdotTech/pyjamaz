@@ -56,6 +56,7 @@ class PVMMemory(AbstractMemory):
 
     def view(self, address: int, length: int) -> memoryview:
         address = int(address) & _ADDR_MASK
+        length = int(length)
         if length < 0:
             raise PVMMemoryError(f"Invalid view length: {length}")
         end = address + length
@@ -130,16 +131,34 @@ class PVMMemory(AbstractMemory):
         raise PVMMemoryError(f"Memory address {addr} ACL {access} check failed")
 
     def read_bytes(self, address: int, length: int, padding: int = None) -> bytes:
+        """GP-0.8.1-section:A.8 (Ψ_M) | Read a contiguous readable byte range from RAM.
+
+        Coerce address and length to arbitrary-precision Python ints so 64-bit
+        register values (e.g. numpy.uint64) cannot overflow ``address + length``.
+        Return an empty (or zero-padded) slice for zero-length reads and reject
+        non-empty ranges outside the 32-bit address space or touching any
+        non-readable page.
+        """
         address = int(address)
+        length = int(length)
+        if padding is not None:
+            padding = int(padding)
+
+        if length == 0:
+            return b"".ljust(padding, b"\0") if padding else b""
+
         if address < 0 or address >= self.SIZE:
             self._mem_addr = address
             raise PVMMemoryError("Host memory address outside address space")
         self._mem_addr = address
 
-        if length <= 0:
+        if length < 0:
             return b"".ljust(padding, b"\0") if padding else b""
 
         end = address + length
+        if end > self.SIZE:
+            self._mem_addr = address
+            raise PVMMemoryError("Host memory address outside address space")
 
         # Note: in most cases were reading from just one page:
         if (address >> _PAGE_SHIFT) == ((end - 1) >> _PAGE_SHIFT):
@@ -149,7 +168,7 @@ class PVMMemory(AbstractMemory):
                     self.logger.debug(f"Not allowed to read {address}(Page={pg})")
                 self._page_fault(pg, address, "read")
 
-            data = bytes(self._mv[address:address + length])
+            data = bytes(self._mv[address:end])
             if padding and len(data) < padding:
                 data = data.ljust(padding, b"\0")
             return data
@@ -175,6 +194,11 @@ class PVMMemory(AbstractMemory):
         return data
 
     def write_bytes(self, address: int, content: Union[bytes, Sequence[int]]) -> None:
+        """GP-0.8.1-eq:A.9 (ε^μ) | Write a contiguous byte range to writable RAM.
+
+        Validate that the entire range lies within the 32-bit address space and
+        that all touched pages are writable before mutating RAM.
+        """
         if not content:
             return
 
@@ -187,6 +211,9 @@ class PVMMemory(AbstractMemory):
 
         length = len(data_bytes)
         end = address + length
+        if end > self.SIZE:
+            self._mem_addr = address
+            raise PVMMemoryError("Host memory address outside address space")
 
         # Single-page fast path
         if (address >> _PAGE_SHIFT) == ((end - 1) >> _PAGE_SHIFT):
@@ -196,7 +223,7 @@ class PVMMemory(AbstractMemory):
                     self.logger.debug(f"Not allowed to write {address}(Page={pg})")
                 self._page_fault(pg, address, "write")
 
-            self._mv[address:address + length] = data_bytes
+            self._mv[address:end] = data_bytes
             return
 
         # Multi-page path: validate ACL page-by-page first, then perform one bulk write.
@@ -216,12 +243,14 @@ class PVMMemory(AbstractMemory):
         self._mv[address:end] = data_bytes
 
     def read_int(self, addr: int, length: int) -> int:
+        length = int(length)
         if length <= 0:
             return 0
         data = self.read_bytes(addr, length)
         return int.from_bytes(data, byteorder="little")
 
     def write_int(self, addr: int, value: int, length: int):
+        length = int(length)
         if length <= 0:
             return
         mask = (1 << (length * 8)) - 1
@@ -254,12 +283,13 @@ class PVMMemory(AbstractMemory):
         return True
 
     def zero(self, page_idx: int, nr_pages: int, acl: int):
+        page_idx, nr_pages = int(page_idx), int(nr_pages)
         if nr_pages <= 0:
             return
 
         start = page_idx * PAGE_SIZE
         end = start + nr_pages * PAGE_SIZE
-        if end > self.SIZE:
+        if start < 0 or end > self.SIZE:
             raise PVMMemoryError(f"Memory zero overflow: {start} + {nr_pages * PAGE_SIZE} > 2^32")
 
         self._mv[start:end] = b"\0" * (nr_pages * PAGE_SIZE)
@@ -267,17 +297,19 @@ class PVMMemory(AbstractMemory):
             self.set_acl(pg, acl)
 
     def void(self, page_idx: int, nr_pages: int, acl: int):
-        if nr_pages <= 0:
+        if int(nr_pages) <= 0:
             return
         self.zero(page_idx, nr_pages, acl)
 
     def change_acl(self, page_idx: int, nr_pages: int, acl: int):
+        page_idx, nr_pages = int(page_idx), int(nr_pages)
         if nr_pages <= 0:
             return
         for pg in range(page_idx, page_idx + nr_pages):
             self.set_acl(pg, acl)
 
     def is_null(self, page_idx: int, nr_pages: int) -> bool:
+        page_idx, nr_pages = int(page_idx), int(nr_pages)
         for pg in range(page_idx, page_idx + nr_pages):
             if pg in self.pages_r or pg in self.pages_w:
                 return False

@@ -1,5 +1,7 @@
 from unittest.mock import Mock
+import warnings
 
+import numpy as np
 import pytest
 
 from jamcodec.base import JamBytes
@@ -11,7 +13,8 @@ from pyjamaz.hostcalls.models import RefineInvocationContext
 from pyjamaz.hostcalls.refine import hc_compile, hc_expunge, hc_invoke, hc_machine
 from pyjamaz.models.state import ServicesState
 from pyjamaz.pvm import PVMInterpreter, PVMMemory, types as pvm_types
-from pyjamaz.pvm.constants import ExitCondition, ExitReason, Opcode
+from pyjamaz.pvm.constants import ExitCondition, ExitReason, MEM_R, MEM_W, Opcode, PVM_PAGE_SIZE
+from pyjamaz.pvm.exceptions import PVMMemoryError
 from pyjamaz.pvm.gas_model import instruction_registers
 from pyjamaz.pvm.invocation import InvocationMutationOutput
 from pyjamaz.pvm.types import PVMCode, PVMProgram
@@ -190,3 +193,254 @@ def test_unknown_hostcall_sets_what_even_when_gas_is_insufficient():
     assert output.exit_condition.reason == ExitReason.out_of_gas
     assert output.gas_limit == 0
     assert output.registers == list(range(7)) + [HostCallResult.WHAT.value] + list(range(8, 13))
+
+
+def _run_single_mem_op(instructions, bitmask, *, regs=None, memory=None):
+    code = PVMCode(0, 0, len(instructions), [], list(instructions), bitmask)
+    registers = [0] * 13 if regs is None else list(regs)
+    mem = PVMMemory() if memory is None else memory
+    interpreter = PVMInterpreter(PVMProgram(code, registers, mem))
+    interpreter.invoke(0, 100)
+    return interpreter
+
+
+@pytest.mark.parametrize(
+    "instructions,bitmask,addr_reg",
+    [
+        pytest.param(
+            bytes((Opcode.store_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+            [True, False, True],
+            0xFFFFFFFFFFFFFFF9,
+            id="store_ind_u64-wrap",
+        ),
+        pytest.param(
+            bytes((Opcode.load_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+            [True, False, True],
+            0xFFFFFFFFFFFFFFF9,
+            id="load_ind_u64-wrap",
+        ),
+        pytest.param(
+            bytes((Opcode.store_ind_u32.value, (3 << 4) | 7, Opcode.trap.value)),
+            [True, False, True],
+            0xFFFFFFFD,
+            id="store_ind_u32-wrap",
+        ),
+        pytest.param(
+            bytes((Opcode.load_ind_u16.value, (3 << 4) | 7, Opcode.trap.value)),
+            [True, False, True],
+            0xFFFFFFFF,
+            id="load_ind_u16-wrap",
+        ),
+        pytest.param(
+            bytes((Opcode.store_u64.value, 7, 0xF9, Opcode.trap.value)),
+            [True, False, False, True],
+            0,
+            id="store_u64-wrap",
+        ),
+        pytest.param(
+            bytes((Opcode.load_u64.value, 7, 0xF9, Opcode.trap.value)),
+            [True, False, False, True],
+            0,
+            id="load_u64-wrap",
+        ),
+    ],
+)
+def test_memory_wraparound_faults_on_unmapped_top_page(instructions, bitmask, addr_reg):
+    regs = [0] * 13
+    regs[3] = addr_reg
+    regs[7] = 0x1122334455667788
+    interpreter = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    exit_condition = interpreter.get_exit_condition()
+    assert exit_condition.reason == ExitReason.page_fault
+    assert exit_condition.value == 0xFFFFF000
+    assert int(interpreter.pc) == 0
+    assert interpreter.gas_paid is True
+    assert int(interpreter.reg[7]) == 0x1122334455667788
+
+
+def test_memory_wraparound_readonly_top_page_faults_on_write_and_panics_on_read():
+    ro_memory_write = PVMMemory()
+    ro_memory_write.add_segment(0xFFFFF000, PVM_PAGE_SIZE, MEM_R, b"\xAA" * PVM_PAGE_SIZE)
+    regs = [0] * 13
+    regs[3] = 0xFFFFFFFFFFFFFFF9
+    regs[7] = 0x1122334455667788
+
+    write_vm = _run_single_mem_op(
+        bytes((Opcode.store_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+        [True, False, True],
+        regs=regs,
+        memory=ro_memory_write,
+    )
+    write_exit = write_vm.get_exit_condition()
+    assert write_exit.reason == ExitReason.page_fault
+    assert write_exit.value == 0xFFFFF000
+    assert int(write_vm.pc) == 0
+    assert write_vm.gas_paid is True
+
+    ro_memory_read = PVMMemory()
+    ro_memory_read.add_segment(0xFFFFF000, PVM_PAGE_SIZE, MEM_R, b"\xAA" * PVM_PAGE_SIZE)
+    read_vm = _run_single_mem_op(
+        bytes((Opcode.load_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+        [True, False, True],
+        regs=regs,
+        memory=ro_memory_read,
+    )
+    assert read_vm.get_exit_condition().reason == ExitReason.panic
+    assert read_vm.gas_paid is False
+    assert int(read_vm.reg[7]) == 0x1122334455667788
+
+
+def test_memory_wraparound_writable_top_page_panics_atomically_without_partial_write():
+    sentinel = b"\x5A" * PVM_PAGE_SIZE
+    memory = PVMMemory()
+    memory.add_segment(0xFFFFF000, PVM_PAGE_SIZE, MEM_W, sentinel)
+    regs = [0] * 13
+    regs[3] = 0xFFFFFFFFFFFFFFF9
+    regs[7] = 0x1122334455667788
+
+    write_vm = _run_single_mem_op(
+        bytes((Opcode.store_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+        [True, False, True],
+        regs=regs,
+        memory=memory,
+    )
+    assert write_vm.get_exit_condition().reason == ExitReason.panic
+    assert write_vm.gas_paid is False
+    assert memory.read_bytes(0xFFFFFFF9, 7) == b"\x5A" * 7
+
+    read_vm = _run_single_mem_op(
+        bytes((Opcode.load_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+        [True, False, True],
+        regs=regs,
+        memory=memory,
+    )
+    assert read_vm.get_exit_condition().reason == ExitReason.panic
+    assert read_vm.gas_paid is False
+    assert int(read_vm.reg[7]) == 0x1122334455667788
+
+
+def test_memory_low_guard_crossing_into_mapped_page_still_panics_atomically():
+    memory = PVMMemory()
+    memory.add_segment(0x10000, PVM_PAGE_SIZE, MEM_W, b"\xCC" * PVM_PAGE_SIZE)
+    regs = [0] * 13
+    regs[3] = 0xFFFC
+    regs[7] = 0x1122334455667788
+
+    write_vm = _run_single_mem_op(
+        bytes((Opcode.store_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+        [True, False, True],
+        regs=regs,
+        memory=memory,
+    )
+    assert write_vm.get_exit_condition().reason == ExitReason.panic
+    assert write_vm.gas_paid is False
+    assert memory.read_bytes(0x10000, 4) == b"\xCC" * 4
+
+    read_vm = _run_single_mem_op(
+        bytes((Opcode.load_ind_u64.value, (3 << 4) | 7, Opcode.trap.value)),
+        [True, False, True],
+        regs=regs,
+        memory=memory,
+    )
+    assert read_vm.get_exit_condition().reason == ExitReason.panic
+    assert read_vm.gas_paid is False
+    assert int(read_vm.reg[7]) == 0x1122334455667788
+
+
+def test_memory_top_page_non_wrapping_end_at_2_32_succeeds():
+    memory = PVMMemory()
+    memory.add_segment(0xFFFFF000, PVM_PAGE_SIZE, MEM_W, bytes(PVM_PAGE_SIZE))
+    regs = [0] * 13
+    regs[3] = 0xFFFFFFF8
+    regs[7] = 0x0102030405060708
+
+    # store_ind_u64 [r3], r7; load_ind_u64 r8, [r3]; trap
+    instructions = bytes((
+        Opcode.store_ind_u64.value, (3 << 4) | 7,
+        Opcode.load_ind_u64.value, (3 << 4) | 8,
+        Opcode.trap.value,
+    ))
+    bitmask = [True, False, True, False, True]
+    interpreter = _run_single_mem_op(instructions, bitmask, regs=regs, memory=memory)
+
+    assert interpreter.get_exit_condition().reason == ExitReason.panic
+    assert int(interpreter.pc) == 4
+    assert int(interpreter.reg[8]) == 0x0102030405060708
+    assert memory.read_bytes(0xFFFFFFF8, 8) == (0x0102030405060708).to_bytes(8, "little")
+
+
+@pytest.mark.parametrize(
+    "address,length,padding,mapped_page",
+    [
+        pytest.param(np.uint64(0x10010), np.uint64(0xFFFFFFFFFFFFFFF8), None, 0x10000, id="same-page-wrap-mapped"),
+        pytest.param(np.uint64(0x10010), np.uint64(0xFFFFFFFFFFFFFFF8), 64, 0x10000, id="same-page-wrap-padded"),
+        pytest.param(np.uint64(0x10000), np.uint64(0xFFFFFFFFFFFF0005), None, None, id="multipage-wrap-unmapped"),
+        pytest.param(np.uint64(0x10000), np.uint64(0xFFFFFFFFFFFF0000), None, 0x10000, id="exact-u64-wrap-to-zero"),
+        pytest.param(np.uint64(0xFFFFF000), np.uint64(0x2000), None, 0xFFFFF000, id="top-page-past-2-32"),
+    ],
+)
+def test_read_bytes_uint64_length_overflow_raises_without_warning(address, length, padding, mapped_page):
+    memory = PVMMemory()
+    if mapped_page is not None:
+        memory.add_segment(mapped_page, PVM_PAGE_SIZE, MEM_R, b"\xAB" * PVM_PAGE_SIZE)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(PVMMemoryError):
+            memory.read_bytes(address, length, padding=padding)
+
+
+def test_write_bytes_overflow_past_2_32_raises_atomically():
+    memory = PVMMemory()
+    memory.add_segment(0xFFFFF000, PVM_PAGE_SIZE, MEM_W, b"\x5A" * PVM_PAGE_SIZE)
+
+    with pytest.raises(PVMMemoryError):
+        memory.write_bytes(0xFFFFF000, b"\x11" * (PVM_PAGE_SIZE + 1))
+
+    assert memory.read_bytes(0xFFFFF000, 16) == b"\x5A" * 16
+
+
+def test_read_bytes_zero_length_with_high_address_matches_is_accessible():
+    memory = PVMMemory()
+    high_addr = np.uint64(0xFFFFFFFFFFFFFFFF)
+    zero_len = np.uint64(0)
+
+    assert memory.is_accessible(high_addr, zero_len, MEM_R) is True
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        assert memory.read_bytes(high_addr, zero_len) == b""
+        assert memory.read_bytes(high_addr, zero_len, padding=16) == bytes(16)
+
+
+def test_halt_get_exit_condition_with_wrapping_uint64_length_emits_no_warning():
+    memory = PVMMemory()
+    memory.add_segment(0x10000, PVM_PAGE_SIZE, MEM_R, b"hello" + bytes(PVM_PAGE_SIZE - 5))
+
+    # jump_ind r0 + 0 (r0 = 0xFFFF0000 halts per GP A.22)
+    instructions = bytes((Opcode.jump_ind.value, 0, Opcode.trap.value))
+    bitmask = [True, False, True]
+
+    regs_overflow = [0] * 13
+    regs_overflow[0] = 0xFFFF0000
+    regs_overflow[7] = 0x10010
+    regs_overflow[8] = 0xFFFFFFFFFFFFFFF8
+    vm_overflow = _run_single_mem_op(instructions, bitmask, regs=regs_overflow, memory=memory)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        exit_overflow = vm_overflow.get_exit_condition()
+    assert exit_overflow.reason == ExitReason.halt
+    assert exit_overflow.value == b""
+
+    regs_ok = [0] * 13
+    regs_ok[0] = 0xFFFF0000
+    regs_ok[7] = 0x10000
+    regs_ok[8] = 5
+    vm_ok = _run_single_mem_op(instructions, bitmask, regs=regs_ok, memory=memory)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        exit_ok = vm_ok.get_exit_condition()
+    assert exit_ok.reason == ExitReason.halt
+    assert exit_ok.value == b"hello"

@@ -433,26 +433,44 @@ class PVMInterpreter:
 
 
     def mem_write(self, opcode, addr, value):
-        """Write to memory based on opcode"""
-        addr = u32(addr)
+        """GP-0.8.1-eq:A.9 (ε^μ) | Write bytes with wraparound fault/panic ordering.
+
+        Validate accessed indices in linear order modulo 2^32 before mutating RAM:
+        an inaccessible byte at address < 2^16 panics; otherwise the lowest
+        inaccessible byte faults on its page address.
+        """
+        addr = int(u32(addr))
         bytes_to_write = self.mem_ops_bytes[opcode]
-        if int(addr) < 65536 or int(addr) + bytes_to_write > 2**32:
+        if addr < 65536:
             raise PanicError("Instruction accesses low memory guard zone")
 
         try:
+            if addr + bytes_to_write > 2**32:
+                if not self.mem.is_accessible(addr, 2**32 - addr, MEM_W):
+                    self.mem._page_fault(addr >> 12, addr, "write")
+                raise PanicError("Instruction accesses low memory guard zone")
             self.mem.write_int(addr, value, bytes_to_write)
         finally:
             self._mem_addr = self.mem._mem_addr
 
 
     def mem_read(self, opcode, addr):
-        """Read from memory based on opcode"""
-        addr = u32(addr)
+        """GP-0.8.1-eq:A.9 (ε^μ) | Read bytes with wraparound fault/panic ordering.
+
+        Validate accessed indices in linear order modulo 2^32 before reading RAM:
+        an inaccessible byte at address < 2^16 panics; otherwise the lowest
+        inaccessible byte faults on its page address.
+        """
+        addr = int(u32(addr))
         bytes_to_read = self.mem_ops_bytes[opcode]
-        if int(addr) < 65536 or int(addr) + bytes_to_read > 2**32:
+        if addr < 65536:
             raise PanicError("Instruction accesses low memory guard zone")
 
         try:
+            if addr + bytes_to_read > 2**32:
+                if not self.mem.is_accessible(addr, 2**32 - addr, MEM_R):
+                    self.mem._page_fault(addr >> 12, addr, "read")
+                raise PanicError("Instruction accesses low memory guard zone")
             return self.mem.read_int(addr, bytes_to_read)
         finally:
             self._mem_addr = self.mem._mem_addr

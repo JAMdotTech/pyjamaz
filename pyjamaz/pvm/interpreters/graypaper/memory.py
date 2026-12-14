@@ -155,16 +155,34 @@ class PVMMemory(AbstractMemory):
 
 
     def read_bytes(self, address: int, length: int, padding: int = None) -> bytes:
+        """GP-0.8.1-section:A.8 (Ψ_M) | Read a contiguous readable byte range from RAM.
+
+        Coerce address and length to arbitrary-precision Python ints so 64-bit
+        register values (e.g. numpy.uint64) cannot overflow ``address + length``.
+        Return an empty (or zero-padded) slice for zero-length reads and reject
+        non-empty ranges outside the 32-bit address space or touching any
+        non-readable page.
+        """
         address = int(address)
+        length = int(length)
+        if padding is not None:
+            padding = int(padding)
+
+        if length == 0:
+            return b"".ljust(padding, b"\0") if padding else b""
+
         if address < 0 or address >= self.SIZE:
             self._mem_addr = address
             raise PVMMemoryError("Host memory address outside address space")
         self._mem_addr = address
 
-        if length <= 0:
+        if length < 0:
             return b"".ljust(padding, b"\0") if padding else b""
 
         end = address + length
+        if end > self.SIZE:
+            self._mem_addr = address
+            raise PVMMemoryError("Host memory address outside address space")
 
         # Note: in most cases were reading from just one page:
         if (address >> _PAGE_SHIFT) == ((end - 1) >> _PAGE_SHIFT):
@@ -209,6 +227,11 @@ class PVMMemory(AbstractMemory):
 
 
     def write_bytes(self, address: int, content: Union[bytes, Sequence[int]]) -> None:
+        """GP-0.8.1-eq:A.9 (ε^μ) | Write a contiguous byte range to writable RAM.
+
+        Validate that the entire range lies within the 32-bit address space and
+        that all touched pages are writable before mutating RAM.
+        """
         if not content:
             return
 
@@ -221,6 +244,9 @@ class PVMMemory(AbstractMemory):
 
         length = len(data_bytes)
         end = address + length
+        if end > self.SIZE:
+            self._mem_addr = address
+            raise PVMMemoryError("Host memory address outside address space")
 
         # Note: single page fast path (most cases)
         if (address >> _PAGE_SHIFT) == ((end - 1) >> _PAGE_SHIFT):
@@ -264,6 +290,7 @@ class PVMMemory(AbstractMemory):
 
 
     def read_int(self, addr: int, length: int) -> int:
+        length = int(length)
         if length <= 0:
             return 0
         data = self.read_bytes(addr, length)
@@ -271,6 +298,7 @@ class PVMMemory(AbstractMemory):
 
 
     def write_int(self, addr: int, value: int, length: int):
+        length = int(length)
         if length <= 0:
             return
         mask = (1 << (length * 8)) - 1
@@ -305,8 +333,13 @@ class PVMMemory(AbstractMemory):
 
 
     def zero(self, page_idx: int, nr_pages: int, acl: int):
+        page_idx, nr_pages = int(page_idx), int(nr_pages)
         if nr_pages <= 0:
             return
+        start = page_idx * PAGE_SIZE
+        end = start + nr_pages * PAGE_SIZE
+        if start < 0 or end > self.SIZE:
+            raise PVMMemoryError(f"Memory zero overflow: {start} + {nr_pages * PAGE_SIZE} > 2^32")
         for pg in range(page_idx, page_idx + nr_pages):
             page_data = self.page_content(pg, create=True)
             page_data[:] = _ZERO_PAGE
@@ -317,12 +350,13 @@ class PVMMemory(AbstractMemory):
 
 
     def void(self, page_idx: int, nr_pages: int, acl: int):
-        if nr_pages <= 0:
+        if int(nr_pages) <= 0:
             return
         self.zero(page_idx, nr_pages, acl)
 
 
     def change_acl(self, page_idx: int, nr_pages: int, acl: int):
+        page_idx, nr_pages = int(page_idx), int(nr_pages)
         if nr_pages <= 0:
             return
         for pg in range(page_idx, page_idx + nr_pages):
@@ -331,6 +365,7 @@ class PVMMemory(AbstractMemory):
 
 
     def is_null(self, page_idx: int, nr_pages: int) -> bool:
+        page_idx, nr_pages = int(page_idx), int(nr_pages)
         for pg in range(page_idx, page_idx + nr_pages):
             if pg in self.pages_r or pg in self.pages_w:
                 return False
