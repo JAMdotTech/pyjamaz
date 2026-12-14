@@ -1,5 +1,7 @@
 from unittest.mock import Mock
+import warnings
 
+import numpy as np
 import pytest
 
 from jamcodec.base import JamBytes
@@ -12,6 +14,7 @@ from pyjamaz.hostcalls.refine import hc_compile, hc_expunge, hc_invoke, hc_machi
 from pyjamaz.models.state import ServicesState
 from pyjamaz.pvm import PVMInterpreter, PVMMemory, types as pvm_types
 from pyjamaz.pvm.constants import ExitCondition, ExitReason, MEM_R, MEM_W, Opcode, PVM_PAGE_SIZE
+from pyjamaz.pvm.exceptions import PVMMemoryError
 from pyjamaz.pvm.gas_model import instruction_registers
 from pyjamaz.pvm.invocation import InvocationMutationOutput
 from pyjamaz.pvm.types import PVMCode, PVMProgram
@@ -365,3 +368,79 @@ def test_memory_top_page_non_wrapping_end_at_2_32_succeeds():
     assert int(interpreter.pc) == 4
     assert int(interpreter.reg[8]) == 0x0102030405060708
     assert memory.read_bytes(0xFFFFFFF8, 8) == (0x0102030405060708).to_bytes(8, "little")
+
+
+@pytest.mark.parametrize(
+    "address,length,padding,mapped_page",
+    [
+        pytest.param(np.uint64(0x10010), np.uint64(0xFFFFFFFFFFFFFFF8), None, 0x10000, id="same-page-wrap-mapped"),
+        pytest.param(np.uint64(0x10010), np.uint64(0xFFFFFFFFFFFFFFF8), 64, 0x10000, id="same-page-wrap-padded"),
+        pytest.param(np.uint64(0x10000), np.uint64(0xFFFFFFFFFFFF0005), None, None, id="multipage-wrap-unmapped"),
+        pytest.param(np.uint64(0x10000), np.uint64(0xFFFFFFFFFFFF0000), None, 0x10000, id="exact-u64-wrap-to-zero"),
+        pytest.param(np.uint64(0xFFFFF000), np.uint64(0x2000), None, 0xFFFFF000, id="top-page-past-2-32"),
+    ],
+)
+def test_read_bytes_uint64_length_overflow_raises_without_warning(address, length, padding, mapped_page):
+    memory = PVMMemory()
+    if mapped_page is not None:
+        memory.add_segment(mapped_page, PVM_PAGE_SIZE, MEM_R, b"\xAB" * PVM_PAGE_SIZE)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(PVMMemoryError):
+            memory.read_bytes(address, length, padding=padding)
+
+
+def test_write_bytes_overflow_past_2_32_raises_atomically():
+    memory = PVMMemory()
+    memory.add_segment(0xFFFFF000, PVM_PAGE_SIZE, MEM_W, b"\x5A" * PVM_PAGE_SIZE)
+
+    with pytest.raises(PVMMemoryError):
+        memory.write_bytes(0xFFFFF000, b"\x11" * (PVM_PAGE_SIZE + 1))
+
+    assert memory.read_bytes(0xFFFFF000, 16) == b"\x5A" * 16
+
+
+def test_read_bytes_zero_length_with_high_address_matches_is_accessible():
+    memory = PVMMemory()
+    high_addr = np.uint64(0xFFFFFFFFFFFFFFFF)
+    zero_len = np.uint64(0)
+
+    assert memory.is_accessible(high_addr, zero_len, MEM_R) is True
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        assert memory.read_bytes(high_addr, zero_len) == b""
+        assert memory.read_bytes(high_addr, zero_len, padding=16) == bytes(16)
+
+
+def test_halt_get_exit_condition_with_wrapping_uint64_length_emits_no_warning():
+    memory = PVMMemory()
+    memory.add_segment(0x10000, PVM_PAGE_SIZE, MEM_R, b"hello" + bytes(PVM_PAGE_SIZE - 5))
+
+    # jump_ind r0 + 0 (r0 = 0xFFFF0000 halts per GP A.22)
+    instructions = bytes((Opcode.jump_ind.value, 0, Opcode.trap.value))
+    bitmask = [True, False, True]
+
+    regs_overflow = [0] * 13
+    regs_overflow[0] = 0xFFFF0000
+    regs_overflow[7] = 0x10010
+    regs_overflow[8] = 0xFFFFFFFFFFFFFFF8
+    vm_overflow = _run_single_mem_op(instructions, bitmask, regs=regs_overflow, memory=memory)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        exit_overflow = vm_overflow.get_exit_condition()
+    assert exit_overflow.reason == ExitReason.halt
+    assert exit_overflow.value == b""
+
+    regs_ok = [0] * 13
+    regs_ok[0] = 0xFFFF0000
+    regs_ok[7] = 0x10000
+    regs_ok[8] = 5
+    vm_ok = _run_single_mem_op(instructions, bitmask, regs=regs_ok, memory=memory)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        exit_ok = vm_ok.get_exit_condition()
+    assert exit_ok.reason == ExitReason.halt
+    assert exit_ok.value == b"hello"
