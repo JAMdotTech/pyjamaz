@@ -93,9 +93,11 @@ def reverse_bytes(x):
 
 
 def count_trailing_zeroes(value, max_bits=64):
+    """GP-0.8.1-section:A.5.9 | Count trailing zero bits in the low ``max_bits`` of ``value``."""
     # https://stackoverflow.com/a/63552117
     # https://github.com/numpy/numpy/issues/16325
     # alternative: https://gmpy2.readthedocs.io/en/latest/mpz.html
+    value &= (1 << max_bits) - 1
     if value == 0:
         return max_bits
     return int(value & -value).bit_length() - 1

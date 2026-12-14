@@ -271,29 +271,37 @@ def branch_jit(pc, offset, condition, basic_block_start_mask, fallthrough):
     return I32(1) if condition else I32(0)
 
 
-@njit(int32(uint32, int32[::1], uint32, uint8[::1]), cache=NUMBA_CACHE)
-def djump_jit(a: U32, jump_table, pc: U32, basic_block_start_mask) -> I32:
-    halt_value = U32((U32(0xFFFFFFFF) - U32(0xFFFF)) & U32_MASK)
+@njit(types.Tuple((int32, int64))(uint32, uint32[::1], uint32, uint8[::1]), cache=NUMBA_CACHE)
+def djump_jit(a: U32, jump_table, pc: U32, basic_block_start_mask):
+    """GP-0.8.1-eq:A.22 (djump) | Resolve an indirect jump target.
+
+    Return ``(-1, 0)`` for halt (``a == 2^32 - 2^16``), ``(-2, 0)`` for an
+    invalid target (panic), or ``(0, target_pc - pc)`` for a valid jump to a
+    basic-block start. Uses unsigned 32-bit jump-table entries (GP-0.8.1-eq:A.2)
+    and returns status separately so negative relative jump distances of ``-1``
+    or ``-2`` never collide with halt or panic sentinels.
+    """
+    halt_value = U32(0xFFFF0000)
     if a == halt_value:
-        return I32(-1)  # Special return code for halt
+        return I32(-1), I64(0)
 
     if (a == 0 or
-        a > len(jump_table) * PVM_DYNAMIC_ALIGNMENT_FACTOR or
+        U64(a) > U64(len(jump_table)) * U64(PVM_DYNAMIC_ALIGNMENT_FACTOR) or
         a % PVM_DYNAMIC_ALIGNMENT_FACTOR != 0
     ):
-        return I32(-2)
+        return I32(-2), I64(0)
 
-    jump_idx = a // PVM_DYNAMIC_ALIGNMENT_FACTOR - 1
+    jump_idx = int(a // PVM_DYNAMIC_ALIGNMENT_FACTOR) - 1
     if jump_idx < 0 or jump_idx >= len(jump_table):
-        return I32(-2)
+        return I32(-2), I64(0)
 
-    target_pc = U32(jump_table[jump_idx])
+    target_pc = jump_table[jump_idx]
 
     tpi = int(target_pc)
-    if not (tpi >= 0 and tpi < len(basic_block_start_mask) and basic_block_start_mask[tpi] != 0):
-        return I32(-2)
+    if not (0 <= tpi < len(basic_block_start_mask) and basic_block_start_mask[tpi] != 0):
+        return I32(-2), I64(0)
 
-    return I32(target_pc - pc)  # Valid skip_len
+    return I32(0), I64(tpi) - I64(pc)
 
 
 @njit(
@@ -406,7 +414,7 @@ def log(opcode_names, local_state, regs, mem, mem_starts, mem_ends):
     int32[::1],      # pc_to_inst_index
     uint8[::1],      # basic_block_start_mask
     int32[::1],      # opcode_scheme_array (len 256)
-    int32[::1],      # jump_table_array
+    uint32[::1],     # jump_table_array
 
     uint64[::1],     # mem_section_starts
     uint64[::1],     # mem_section_ends
@@ -471,7 +479,11 @@ def invoke_native(
     """
     Numba compiled core interpreter loop
 
-    GP-0.8.1-section:A.5.12 | Clamp both load_imm_jump_ind register operands.
+    GP-0.8.1-eq:A.2,A.22 | Resolve indirect jumps against unsigned 32-bit
+    jump-table entries without sentinel collisions on negative jump distances.
+    GP-0.8.1-section:A.5.10,A.5.12,A.5.13 | Mask immediate rotation counts,
+    clamp both load_imm_jump_ind register operands, and evaluate div_u_32's
+    zero-divisor check on the low 32 bits.
 
     Returns:
         Error code (0 = success, >0 = specific error)
@@ -664,14 +676,14 @@ def invoke_native(
 
             if opcode == op_jump_ind:
                 jump_target = U32(((U64(reg[r_a]) + U64(v_x)) & U32_MASK))
-                djump_result = djump_jit(jump_target, jump_table, pc, basic_block_start_mask)
-                if djump_result == I32(-1):
+                djump_status, djump_skip = djump_jit(jump_target, jump_table, pc, basic_block_start_mask)
+                if djump_status == I32(-1):
                     skip_len = I64(0)
                     return sync_state_and_return(reg, registers_out, state_out, EXIT_HALT, pc, gas, inst_nr, exit_value, skip_len, ERROR_NONE, current_block_start)
-                elif djump_result == I32(-2):
+                elif djump_status == I32(-2):
                     return sync_state_and_return(reg, registers_out, state_out, EXIT_PANIC, pc, gas, inst_nr, exit_value, skip_len, ERROR_PANIC_INVALID_DJUMP, current_block_start)
                 else:
-                    skip_len = djump_result
+                    skip_len = djump_skip
                     if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             elif opcode == op_load_imm:
@@ -1238,19 +1250,19 @@ def invoke_native(
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             elif opcode == op_rot_r_64_imm:
-                reg[r_a] = rori64_jit(w_b, v_x)
+                reg[r_a] = rori64_jit(w_b, U64(v_x) & U64(63))
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             elif opcode == op_rot_r_64_imm_alt:
-                reg[r_a] = rori64_jit(v_x, w_b)
+                reg[r_a] = rori64_jit(v_x, U64(w_b) & U64(63))
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             elif opcode == op_rot_r_32_imm:
-                reg[r_a] = pvm_X_jit(rori32_jit(U32(w_b), U32(v_x)), U8(4))
+                reg[r_a] = pvm_X_jit(rori32_jit(U32(w_b), U32(v_x) & U32(31)), U8(4))
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             elif opcode == op_rot_r_32_imm_alt:
-                reg[r_a] = pvm_X_jit(rori32_jit(U32(v_x), U32(w_b)), U8(4))
+                reg[r_a] = pvm_X_jit(rori32_jit(U32(v_x), U32(w_b) & U32(31)), U8(4))
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             else:
@@ -1336,14 +1348,14 @@ def invoke_native(
             if opcode == op_load_imm_jump_ind:
                 reg[r_a] = v_x
                 jump_target = (U64(w_b) + U64(v_y)) & U32_MASK
-                djump_result = djump_jit(U32(jump_target), jump_table, pc, basic_block_start_mask)
-                if djump_result == I32(-1):
+                djump_status, djump_skip = djump_jit(U32(jump_target), jump_table, pc, basic_block_start_mask)
+                if djump_status == I32(-1):
                     skip_len = I64(0)
                     return sync_state_and_return(reg, registers_out, state_out, EXIT_HALT, pc, gas, inst_nr, exit_value, skip_len, ERROR_NONE, current_block_start)
-                elif djump_result == I32(-2):
+                elif djump_status == I32(-2):
                     return sync_state_and_return(reg, registers_out, state_out, EXIT_PANIC, pc, gas, inst_nr, exit_value, skip_len, ERROR_PANIC_INVALID_DJUMP, current_block_start)
                 else:
-                    skip_len = djump_result
+                    skip_len = djump_skip
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
             else:
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
@@ -1375,11 +1387,13 @@ def invoke_native(
                 if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             elif opcode == op_div_u_32:
-                if w_b == 0:
+                wb32 = U64(w_b) & U32_MASK
+                if wb32 == 0:
                     reg[r_d] = U64(0xFFFFFFFFFFFFFFFF)
                     if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
                 else:
-                    reg[r_d] = pvm_X_jit(U32(w_a) // U32(w_b), U8(4))
+                    wa32 = U64(w_a) & U32_MASK
+                    reg[r_d] = pvm_X_jit(U32(wa32 // wb32), U8(4))
                     if logging: log(opcode_names, local_state, reg, section_arrays, mem_section_starts, mem_section_ends)
 
             elif opcode == op_div_s_32:
@@ -1719,7 +1733,8 @@ class PVMInterpreter:
                 "code_size": U64(code_length),
                 "code_valid": code_valid,
                 "jump_table": jump_table,
-                "jump_table_array": np.array(jump_table, dtype=np.int32),
+                # GP-0.8.1-eq:A.2 permits unsigned 32-bit jump-table entries (z <= 4).
+                "jump_table_array": np.array(jump_table, dtype=np.uint32),
                 "inst_bitmask": inst_bitmask,
                 "inst_pos": inst_pos,
                 "inst_arg_len": inst_arg_len,

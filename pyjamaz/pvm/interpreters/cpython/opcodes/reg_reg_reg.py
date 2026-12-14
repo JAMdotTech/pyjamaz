@@ -32,11 +32,17 @@ def _op_mul_32(vm):
     vm.log and vm.log(reg1=r_d, reg2=r_a, reg3=r_d, context={"w'_d": vm.reg[r_d]})
 
 def _op_div_u_32(vm):
+    """GP-0.8.1-section:A.5.13 | Unsigned 32-bit division with sign-extension.
+
+    Evaluate the zero-divisor check against the low 32 bits of ``r_b``,
+    returning ``2^64 - 1`` when ``w_b mod 2^32 == 0``.
+    """
     r_a, r_b, r_d, a, b = _fetch_reg_reg_reg(vm)
-    if b == 0:
+    b32 = u32(b)
+    if b32 == 0:
         vm.reg[r_d] = (1 << 64) - 1
     else:
-        vm.reg[r_d] = pvm_X(u32(a) // u32(b), 4)
+        vm.reg[r_d] = pvm_X(u32(a) // b32, 4)
     vm.log and vm.log(reg1=r_d, reg2=r_a, reg3=r_d, context={"w'_d": vm.reg[r_d]})
 
 def _op_div_s_32(vm):
