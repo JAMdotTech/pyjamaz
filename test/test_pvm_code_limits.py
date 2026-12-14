@@ -444,3 +444,218 @@ def test_halt_get_exit_condition_with_wrapping_uint64_length_emits_no_warning():
         exit_ok = vm_ok.get_exit_condition()
     assert exit_ok.reason == ExitReason.halt
     assert exit_ok.value == b"hello"
+
+
+@pytest.mark.parametrize("divisor", [0, 1 << 32, 1 << 40, 1 << 63])
+def test_div_u_32_zero_low_32_bits_returns_u64_max(divisor):
+    # GP-0.8.1-section:A.5.13: div_u_32 r3, r1, r2; jump_ind r0
+    instructions = bytes((Opcode.div_u_32.value, (2 << 4) | 1, 3, Opcode.jump_ind.value, 0))
+    bitmask = [True, False, False, True, False]
+    regs = [0] * 13
+    regs[0] = 0xFFFF0000
+    regs[1] = 7
+    regs[2] = divisor
+
+    vm = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    assert vm.get_exit_condition().reason == ExitReason.halt
+    assert int(vm.reg[3]) == (1 << 64) - 1
+
+
+def test_div_u_32_ignores_upper_32_bits_and_sign_extends():
+    # GP-0.8.1-section:A.5.13: div_u_32 r3, r1, r2; jump_ind r0
+    instructions = bytes((Opcode.div_u_32.value, (2 << 4) | 1, 3, Opcode.jump_ind.value, 0))
+    bitmask = [True, False, False, True, False]
+    regs = [0] * 13
+    regs[0] = 0xFFFF0000
+    regs[1] = (1 << 40) | 0x80000000
+    regs[2] = (1 << 32) | 1
+
+    vm = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    assert vm.get_exit_condition().reason == ExitReason.halt
+    assert int(vm.reg[3]) == 0xFFFFFFFF80000000
+
+
+@pytest.mark.parametrize("value,expected", [
+    (0, 32),
+    (1 << 32, 32),
+    (1 << 40, 32),
+    (1 << 63, 32),
+    ((1 << 40) | (1 << 5), 5),
+])
+def test_trailing_zero_bits_32_truncates_to_low_32_bits(value, expected):
+    # GP-0.8.1-section:A.5.9: trailing_zero_bits_32 r3, r2; jump_ind r0
+    instructions = bytes((Opcode.trailing_zero_bits_32.value, (2 << 4) | 3, Opcode.jump_ind.value, 0))
+    bitmask = [True, False, True, False]
+    regs = [0] * 13
+    regs[0] = 0xFFFF0000
+    regs[2] = value
+
+    vm = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    assert vm.get_exit_condition().reason == ExitReason.halt
+    assert int(vm.reg[3]) == expected
+
+
+@pytest.mark.parametrize("prefix_count", [1, 2])
+@pytest.mark.parametrize("use_load_imm", [False, True])
+def test_djump_negative_one_and_two_byte_offsets_loop_until_oog(prefix_count, use_load_imm):
+    # GP-0.8.1-eq:A.22: relative jump distances of -1 and -2 must not collide
+    # with halt (-1) or panic (-2) sentinels in Numba's djump helper.
+    prefix = [Opcode.fallthrough.value] * prefix_count
+    if use_load_imm:
+        # load_imm_jump_ind r1, r0, v_x=42, v_y=0 (reg_byte=(0<<4)|1, lx=1, vx=42)
+        tail = [Opcode.load_imm_jump_ind.value, 1, 1, 42]
+        tail_mask = [True, False, False, False]
+    else:
+        # jump_ind r0 + 0
+        tail = [Opcode.jump_ind.value, 0]
+        tail_mask = [True, False]
+
+    instructions = bytes(prefix + tail)
+    bitmask = [True] * prefix_count + tail_mask
+    blob = (
+        code_header(jump_table_entries=1, code_length=len(instructions), entry_width=1)
+        + bytes((0,))
+        + instructions
+        + bytes((sum(1 << i for i, bit in enumerate(bitmask) if bit),))
+    )
+    code = PVMCode.from_jam_bytes(JamBytes(blob))
+    regs = [0] * 13
+    regs[0] = 2  # jump_table[0] == 0
+
+    vm = PVMInterpreter(PVMProgram(code, regs, PVMMemory()))
+    vm.invoke(0, 100)
+
+    assert vm.get_exit_condition().reason == ExitReason.out_of_gas
+    assert int(vm.pc) == prefix_count
+    if use_load_imm:
+        assert int(vm.reg[1]) == 42
+
+
+def test_jump_table_accepts_unsigned_4_byte_entries_above_i32_max():
+    # GP-0.8.1-eq:A.2: jump-table entries are unsigned 32-bit integers (z <= 4).
+    instructions = bytes((Opcode.jump_ind.value, 0))
+    bitmask_byte = bytes((0b01,))
+    blob = (
+        code_header(jump_table_entries=2, code_length=len(instructions), entry_width=4)
+        + (0x80000000).to_bytes(4, "little")
+        + (0xFFFFFFFF).to_bytes(4, "little")
+        + instructions
+        + bitmask_byte
+    )
+    code = PVMCode.from_jam_bytes(JamBytes(blob))
+
+    # Unused high-bit entries must not break initialization or halt.
+    regs_halt = [0] * 13
+    regs_halt[0] = 0xFFFF0000
+    vm_halt = PVMInterpreter(PVMProgram(code, regs_halt, PVMMemory()))
+    vm_halt.invoke(0, 100)
+    assert vm_halt.get_exit_condition().reason == ExitReason.halt
+
+    # Jumping to an out-of-range high-bit target must panic cleanly.
+    for target_index in (2, 4):
+        regs_panic = [0] * 13
+        regs_panic[0] = target_index
+        vm_panic = PVMInterpreter(PVMProgram(code, regs_panic, PVMMemory()))
+        vm_panic.invoke(0, 100)
+        assert vm_panic.get_exit_condition().reason == ExitReason.panic
+
+
+def test_load_imm_jump_ind_clamps_both_register_operands():
+    # GP-0.8.1-section:A.5.12: r_a = min(12, 15) = 12, r_b = min(12, 15) = 12.
+    # Reads w_b = r12 (0xFFFF0000 -> halt) before storing v_x = 42 into r12.
+    instructions = bytes((Opcode.load_imm_jump_ind.value, 0xFF, 0x01, 42))
+    bitmask = [True, False, False, False]
+    regs = list(range(13))
+    regs[12] = 0xFFFF0000
+
+    vm = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    assert vm.get_exit_condition().reason == ExitReason.halt
+    assert int(vm.reg[12]) == 42
+
+
+@pytest.mark.parametrize(
+    "opcode,val,shift,expected",
+    [
+        pytest.param(Opcode.rot_r_64_imm, 0x0123456789ABCDEF, 0, 0x0123456789ABCDEF, id="rot_r_64_imm-0"),
+        pytest.param(Opcode.rot_r_64_imm, 0x0123456789ABCDEF, 64, 0x0123456789ABCDEF, id="rot_r_64_imm-64"),
+        pytest.param(Opcode.rot_r_64_imm, 0x0123456789ABCDEF, 68, 0xF0123456789ABCDE, id="rot_r_64_imm-68"),
+        pytest.param(Opcode.rot_r_64_imm, 0x0123456789ABCDEF, 0xFF, 0x02468ACF13579BDE, id="rot_r_64_imm-neg1"),
+        pytest.param(Opcode.rot_r_32_imm, 0x12345678, 0, 0x12345678, id="rot_r_32_imm-0"),
+        pytest.param(Opcode.rot_r_32_imm, 0x89ABCDEF, 32, 0xFFFFFFFF89ABCDEF, id="rot_r_32_imm-32"),
+        pytest.param(Opcode.rot_r_32_imm, 0x01234567, 36, 0x70123456, id="rot_r_32_imm-36"),
+        pytest.param(Opcode.rot_r_32_imm, 0x89ABCDEF, 0xFF, 0x13579BDF, id="rot_r_32_imm-neg1"),
+    ],
+)
+def test_rotate_imm_edge_shift_counts(opcode, val, shift, expected):
+    # GP-0.8.1-section:A.5.10: r1 = rotate(r2, v_x); jump_ind r0
+    instructions = bytes((opcode.value, (2 << 4) | 1, shift, Opcode.jump_ind.value, 0))
+    bitmask = [True, False, False, True, False]
+    regs = [0] * 13
+    regs[0] = 0xFFFF0000
+    regs[2] = val
+
+    vm = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    assert vm.get_exit_condition().reason == ExitReason.halt
+    assert int(vm.reg[1]) == expected
+
+
+@pytest.mark.parametrize(
+    "opcode,imm_byte,shift_reg,expected",
+    [
+        pytest.param(Opcode.rot_r_64_imm_alt, 0x01, 0, 1, id="rot_r_64_imm_alt-0"),
+        pytest.param(Opcode.rot_r_64_imm_alt, 0x01, 64, 1, id="rot_r_64_imm_alt-64"),
+        pytest.param(Opcode.rot_r_64_imm_alt, 0x01, 65, 1 << 63, id="rot_r_64_imm_alt-65"),
+        pytest.param(Opcode.rot_r_32_imm_alt, 0x01, 0, 1, id="rot_r_32_imm_alt-0"),
+        pytest.param(Opcode.rot_r_32_imm_alt, 0x01, 32, 1, id="rot_r_32_imm_alt-32"),
+        pytest.param(Opcode.rot_r_32_imm_alt, 0x01, 33, 0xFFFFFFFF80000000, id="rot_r_32_imm_alt-33"),
+    ],
+)
+def test_rotate_imm_alt_edge_shift_counts(opcode, imm_byte, shift_reg, expected):
+    # GP-0.8.1-section:A.5.10: r1 = rotate(v_x, r2); jump_ind r0
+    instructions = bytes((opcode.value, (2 << 4) | 1, imm_byte, Opcode.jump_ind.value, 0))
+    bitmask = [True, False, False, True, False]
+    regs = [0] * 13
+    regs[0] = 0xFFFF0000
+    regs[2] = shift_reg
+
+    vm = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    assert vm.get_exit_condition().reason == ExitReason.halt
+    assert int(vm.reg[1]) == expected
+
+
+@pytest.mark.parametrize(
+    "opcode,val,shift,expected",
+    [
+        pytest.param(Opcode.rot_l_64, 0x0123456789ABCDEF, 0, 0x0123456789ABCDEF, id="rot_l_64-0"),
+        pytest.param(Opcode.rot_l_64, 0x0123456789ABCDEF, 64, 0x0123456789ABCDEF, id="rot_l_64-64"),
+        pytest.param(Opcode.rot_l_64, 0x0123456789ABCDEF, 68, 0x123456789ABCDEF0, id="rot_l_64-68"),
+        pytest.param(Opcode.rot_r_64, 0x0123456789ABCDEF, 0, 0x0123456789ABCDEF, id="rot_r_64-0"),
+        pytest.param(Opcode.rot_r_64, 0x0123456789ABCDEF, 64, 0x0123456789ABCDEF, id="rot_r_64-64"),
+        pytest.param(Opcode.rot_r_64, 0x0123456789ABCDEF, 68, 0xF0123456789ABCDE, id="rot_r_64-68"),
+        pytest.param(Opcode.rot_l_32, 0x01234567, 0, 0x01234567, id="rot_l_32-0"),
+        pytest.param(Opcode.rot_l_32, 0x89ABCDEF, 32, 0xFFFFFFFF89ABCDEF, id="rot_l_32-32"),
+        pytest.param(Opcode.rot_l_32, 0x01234567, 36, 0x12345670, id="rot_l_32-36"),
+        pytest.param(Opcode.rot_r_32, 0x01234567, 0, 0x01234567, id="rot_r_32-0"),
+        pytest.param(Opcode.rot_r_32, 0x89ABCDEF, 32, 0xFFFFFFFF89ABCDEF, id="rot_r_32-32"),
+        pytest.param(Opcode.rot_r_32, 0x01234567, 36, 0x70123456, id="rot_r_32-36"),
+    ],
+)
+def test_rotate_reg_edge_shift_counts(opcode, val, shift, expected):
+    # GP-0.8.1-section:A.5.13: r3 = rotate(r1, r2); jump_ind r0
+    instructions = bytes((opcode.value, (2 << 4) | 1, 3, Opcode.jump_ind.value, 0))
+    bitmask = [True, False, False, True, False]
+    regs = [0] * 13
+    regs[0] = 0xFFFF0000
+    regs[1] = val
+    regs[2] = shift
+
+    vm = _run_single_mem_op(instructions, bitmask, regs=regs)
+
+    assert vm.get_exit_condition().reason == ExitReason.halt
+    assert int(vm.reg[3]) == expected

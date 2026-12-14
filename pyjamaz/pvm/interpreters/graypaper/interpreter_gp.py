@@ -343,6 +343,10 @@ class PVMInterpreter:
         gas: int,
         log=False,
     ):
+        """GP-0.8.1-eq:A.1 | Execute PVM instructions using the Gray Paper backend.
+
+        GP-0.8.1-section:A.5.12 | Clamp both ``load_imm_jump_ind`` register operands.
+        """
         checked_gas = validate_pvm_gas(gas)
         skip_first_block_charge = (
             self.status == ExitReason.page_fault.value and int(self.pc) == int(pc)
@@ -929,11 +933,11 @@ class PVMInterpreter:
                                 raise InvalidOpcode(f"Invalid reg_reg opcode: {opcode} for instruction type {inst_type}")
 
 
-                    # GP-0.8.0-section:A.5.12 | Instructions with Arguments of Two Registers and Two Immediates
+                    # GP-0.8.1-section:A.5.12 | Instructions with Arguments of Two Registers and Two Immediates
                     case InstructionType.reg_reg_imm_imm:
                         # For the first byte after the opcode, the 1st 4 bits are reserved for register address to read w_a into
                         r_a = min(12, self.code[self.pc + 1] % 16)
-                        r_b = self.code[self.pc + 1] // 16
+                        r_b = min(12, self.code[self.pc + 1] // 16)
 
                         #w_a = self.reg[r_a]
                         w_b = self.reg[r_b]

@@ -79,26 +79,54 @@ def smul_u64wide_jit(a: I64, b: U64) -> (U64, U64):
 
 @njit(uint64(uint64, uint64), cache=NUMBA_CACHE)
 def rori64_jit(x: U64, shift_amount: U64) -> U64:
-    """Rotate right for 64-bit integers."""
-    return U64(((x >> shift_amount) | (x << (64 - shift_amount))) & 0xFFFFFFFFFFFFFFFF)
+    """GP-0.8.1-section:A.5.10,A.5.13 | Rotate a 64-bit unsigned integer right.
+
+    Mask the shift count modulo 64 and short-circuit zero shifts to avoid
+    shift widths >= 64 (LLVM undefined behavior).
+    """
+    s = shift_amount & U64(63)
+    if s == U64(0):
+        return x
+    return U64((x >> s) | (x << (U64(64) - s)))
 
 
 @njit(uint64(uint64, uint64), cache=NUMBA_CACHE)
 def roli64_jit(x: U64, shift_amount: U64) -> U64:
-    """Rotate left for 64-bit integers."""
-    return U64(((x << shift_amount) | (x >> (64 - shift_amount))) & 0xFFFFFFFFFFFFFFFF)
+    """GP-0.8.1-section:A.5.13 | Rotate a 64-bit unsigned integer left.
+
+    Mask the shift count modulo 64 and short-circuit zero shifts to avoid
+    shift widths >= 64 (LLVM undefined behavior).
+    """
+    s = shift_amount & U64(63)
+    if s == U64(0):
+        return x
+    return U64((x << s) | (x >> (U64(64) - s)))
 
 
 @njit(uint32(uint32, uint32), cache=NUMBA_CACHE)
 def rori32_jit(x: U32, shift_amount: U32) -> U32:
-    """Rotate right for 32-bit integers."""
-    return U32(((x >> shift_amount) | (x << (32 - shift_amount))) & 0xFFFFFFFF)
+    """GP-0.8.1-section:A.5.10,A.5.13 | Rotate a 32-bit unsigned integer right.
+
+    Mask the shift count modulo 32 and short-circuit zero shifts to avoid
+    shift widths >= 32 (LLVM undefined behavior).
+    """
+    s = shift_amount & U32(31)
+    if s == U32(0):
+        return x
+    return U32((x >> s) | (x << (U32(32) - s)))
 
 
 @njit(uint32(uint32, uint32), cache=NUMBA_CACHE)
 def roli32_jit(x: U32, shift_amount: U32) -> U32:
-    """Rotate left for 32-bit integers."""
-    return U32(((x << shift_amount) | (x >> (32 - shift_amount))) & 0xFFFFFFFF)
+    """GP-0.8.1-section:A.5.13 | Rotate a 32-bit unsigned integer left.
+
+    Mask the shift count modulo 32 and short-circuit zero shifts to avoid
+    shift widths >= 32 (LLVM undefined behavior).
+    """
+    s = shift_amount & U32(31)
+    if s == U32(0):
+        return x
+    return U32((x << s) | (x >> (U32(32) - s)))
 
 
 @njit(int64(int64, int64), cache=NUMBA_CACHE)
